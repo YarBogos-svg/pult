@@ -22,10 +22,13 @@ function Show-CrashLog {
     }
 }
 
-function Invoke-Pult([string[]]$Args) {
-    $label = "Pult.exe $($Args -join ' ')"
+function Invoke-Pult([string[]]$PultArgs) {
+    if (-not $PultArgs -or $PultArgs.Count -eq 0) {
+        throw "Invoke-Pult вызван без аргументов: Pult.exe нельзя запускать в GUI-режиме во время smoke-теста"
+    }
+    $label = "Pult.exe $($PultArgs -join ' ')"
     Write-Host "Running $label..."
-    $p = Start-Process -FilePath $Exe -ArgumentList $Args -PassThru -NoNewWindow
+    $p = Start-Process -FilePath $Exe -ArgumentList $PultArgs -PassThru -NoNewWindow
     $null = $p.Handle
     if (-not $p.WaitForExit($TimeoutMs)) {
         try { $p.Kill() } catch {}
