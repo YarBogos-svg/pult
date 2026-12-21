@@ -113,6 +113,9 @@ def test_source_update_file_list_includes_runtime():
     assert "pult_runtime.py" in runtime.SOURCE_UPDATE_FILES
     assert "pult_app.py" in runtime.SOURCE_UPDATE_FILES
     assert "pult_gui.py" in runtime.SOURCE_UPDATE_FILES
+    assert "parsers/_common.py" in runtime.SOURCE_UPDATE_FILES
+    assert "pult_queue.py" in runtime.SOURCE_UPDATE_FILES
+    assert "pult_alert.py" in runtime.SOURCE_UPDATE_FILES
 
 
 def test_relaunch_source_uses_gui_entry(monkeypatch):

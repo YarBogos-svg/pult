@@ -20,10 +20,10 @@ from playwright.async_api import TimeoutError as PlaywrightTimeout
 from playwright.async_api import async_playwright
 
 _APP_ROOT = Path(__file__).resolve().parent.parent
+PARSER_NAME = "partsagro"
 if str(_APP_ROOT) not in sys.path:
     sys.path.insert(0, str(_APP_ROOT))
 
-CHROME = "/opt/pw-browsers/chromium_headless_shell-1248/chrome-headless-shell-linux64/chrome-headless-shell"
 BASE = "https://data.partsagro.ru"
 COLUMNS = ["Название", "Артикул", "Бренд", "Цена", "Наличие", "OEM-номер", "Бренд OEM"]
 LOG_FILE: Path | None = None
@@ -94,33 +94,49 @@ async def page_text(page) -> str:
 
 
 async def is_challenge(page) -> bool:
+    from parsers._common import html_has_challenge_text, visible_challenge_widget
+    if await visible_challenge_widget(page):
+        return True
     html = await page_text(page)
     if not html:
         return False
-    markers = (
-        "captcha",
-        "recaptcha",
-        "hcaptcha",
-        "я не робот",
-        "подтвердите, что вы не робот",
-        "проверка безопасности",
-        "капча",
-    )
-    return any(marker in html for marker in markers)
+    if html_has_challenge_text(html):
+        return True
+    visible = html
+    try:
+        from parsers._common import strip_scripts
+        visible = strip_scripts(html).lower()
+    except Exception:
+        pass
+    return "капча" in visible and "я не робот" in visible
 
 
 async def wait_user(page, stop, reason: str) -> bool:
-    log(f"ПАУЗА {reason} Реши это в окне браузера и нажми «Продолжить».")
     try:
-        await page.bring_to_front()
+        from parsers._common import finish_challenge, prepare_challenge
+        await prepare_challenge(page, log)
+        log(f"ПАУЗА {reason} Реши это в окне браузера и нажми «Продолжить».")
     except Exception:
-        pass
+        log(f"ПАУЗА {reason} Реши это в окне браузера и нажми «Продолжить».")
+        try:
+            await page.bring_to_front()
+        except Exception:
+            pass
     while not stop.is_set():
         if CONTINUE is not None and CONTINUE.exists():
             CONTINUE.unlink(missing_ok=True)
-            log("Продолжаю")
+            try:
+                from parsers._common import finish_challenge
+                await finish_challenge(page, PARSER_NAME, log)
+            except Exception:
+                log("Продолжаю")
             return True
         await asyncio.sleep(0.4)
+    try:
+        from parsers._common import guard_for
+        guard_for(page.context).restore()
+    except Exception:
+        pass
     return False
 
 
@@ -140,6 +156,9 @@ async def try_login(page, login: str, password: str, stop) -> None:
         if await is_challenge(page):
             if not await wait_user(page, stop, "Сайт просит проверку перед входом."):
                 return
+        from parsers._common import maybe_skip_login
+        if await maybe_skip_login(page, getattr(page.context, "_pult_session", False), log):
+            return
         if login and password:
             secret = page.locator("input[type='password']").first
             if await secret.count():
@@ -271,6 +290,48 @@ async def scroll_all(page, stop) -> int:
     return previous
 
 
+TABLE_ROWS_JS = """() => Array.from(document.querySelectorAll("table#table tbody tr")).map((row) => {
+    const nameEl = row.querySelector("b.catalog-name span") || row.querySelector("b.catalog-name");
+    const name = ((nameEl && (nameEl.getAttribute("title") || nameEl.textContent)) || "").replace(/\\s+/g, " ").trim();
+    const skuEl = row.querySelector("span.selectable-art");
+    const article = ((skuEl && skuEl.textContent) || "").replace(/\\s+/g, " ").trim();
+    let price = "";
+    for (const cell of row.querySelectorAll("td.text-right span.copy.selectable")) {
+        const classes = cell.getAttribute("class") || "";
+        if (classes.includes("total-sum")) continue;
+        const text = (cell.textContent || "").trim();
+        if (text.includes("₽") || /\\d/.test(text)) { price = text; break; }
+    }
+    let availability = "";
+    for (const cell of row.querySelectorAll("td.text-center")) {
+        const text = (cell.textContent || "").replace(/\\s+/g, " ").trim();
+        const match = text.match(/(\\d+)\\s*\\/\\s*(\\d+)/);
+        if (match) { availability = match[1] + " / " + match[2]; break; }
+    }
+    return {name, article, price, availability};
+})"""
+
+
+def normalize_row(raw: dict, brand_name: str) -> dict | None:
+    name = re.sub(r"\s+", " ", raw.get("name") or "").strip()
+    article = re.sub(r"\s+", " ", raw.get("article") or "").strip()
+    if brand_name and article.lower().endswith(" " + brand_name.lower()):
+        article = article[: -(len(brand_name) + 1)].strip()
+    if not name or not article:
+        return None
+    return {"Название": name, "Артикул": article, "Цена": raw.get("price") or "", "Наличие": raw.get("availability") or ""}
+
+
+async def table_rows(page, brand_name: str) -> list[dict]:
+    raw_rows = await page.evaluate(TABLE_ROWS_JS)
+    items = []
+    for raw in raw_rows or []:
+        item = normalize_row(raw, brand_name)
+        if item:
+            items.append(item)
+    return items
+
+
 async def row_item(row, brand_name: str) -> dict | None:
     name_el = row.locator("b.catalog-name span").first
     name = ""
@@ -312,26 +373,56 @@ async def oem_from_popup(page, row) -> list[dict]:
         name = row.locator("b.catalog-name").first
         if not await name.count():
             return found
+        oem_ready = """() => {
+            const nodes = document.querySelectorAll(".modal.show .sku-right ul li span.ng-binding, .modal.in .sku-right ul li span.ng-binding");
+            return nodes.length > 0 || !!document.querySelector(".modal.show .sku-right, .modal.in .sku-right");
+        }"""
+        scoped = await row.evaluate(
+            """(node) => {
+                try {
+                    if (!window.angular) return [];
+                    const scope = window.angular.element(node).scope();
+                    const item = scope && (scope.item || scope.row || scope.product || scope.$parent && scope.$parent.item);
+                    const raw = item && (item.oem || item.oems || item.OEM || item.analogs || []);
+                    if (!Array.isArray(raw)) return [];
+                    return raw.map((entry) => {
+                        if (typeof entry === "string") return entry;
+                        return [entry.number || entry.oem || entry.sku || "", entry.brand || entry.brand_name || ""].join(" ").trim();
+                    }).filter(Boolean);
+                } catch (error) {
+                    return [];
+                }
+            }"""
+        )
+        for raw in scoped or []:
+            text = re.sub(r"\s+", " ", str(raw)).strip()
+            number, _, brand = text.partition(" ")
+            if number and (number, brand.strip()) not in {(item["oem"], item["brand"]) for item in found}:
+                found.append({"oem": number, "brand": brand.strip()})
+        if found:
+            return found
         await name.scroll_into_view_if_needed()
-        await page.wait_for_timeout(200)
         await name.click()
         await page.wait_for_selector(".modal.show .sku-right, .modal.in .sku-right", timeout=8000)
-        await page.wait_for_timeout(500)
-        for item in await page.locator(".modal.show .sku-right ul li span.ng-binding, .modal.in .sku-right ul li span.ng-binding").all():
-            raw = re.sub(r"\s+", " ", (await item.inner_text())).strip()
-            if not raw:
-                continue
+        await page.wait_for_function(oem_ready, timeout=8000)
+        modal_rows = await page.evaluate(
+            """() => Array.from(document.querySelectorAll(".modal.show .sku-right ul li span.ng-binding, .modal.in .sku-right ul li span.ng-binding")).map((node) => (node.textContent || "").replace(/\\s+/g, " ").trim()).filter(Boolean)"""
+        )
+        for raw in modal_rows or []:
             number, _, brand = raw.partition(" ")
             number = number.strip()
             brand = brand.strip()
-            if number and (number, brand) not in {(row["oem"], row["brand"]) for row in found}:
+            if number and (number, brand) not in {(item["oem"], item["brand"]) for item in found}:
                 found.append({"oem": number, "brand": brand})
         close = page.locator(".modal.show .modal-footer button[data-dismiss='modal'], .modal.in .modal-footer button[data-dismiss='modal']").first
         if await close.count():
             await close.click()
         else:
             await page.keyboard.press("Escape")
-        await page.wait_for_timeout(700)
+        try:
+            await page.wait_for_selector(".modal.show, .modal.in", state="hidden", timeout=3000)
+        except Exception:
+            pass
     except Exception as error:
         log(f"OEM не открылся: {str(error)[:80]}")
         try:
@@ -393,10 +484,8 @@ def write_xlsx(path: Path, by_brand: dict[str, list[dict]]) -> None:
     for column in range(1, 4):
         summary.column_dimensions[get_column_letter(column)].width = 28
     summary.freeze_panes = "A2"
-    path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_suffix(".tmp.xlsx")
-    book.save(tmp)
-    tmp.replace(path)
+    from parsers._common import save_workbook
+    save_workbook(book, path)
 
 
 def load_progress(path: Path) -> dict[str, list[dict]]:
@@ -410,7 +499,8 @@ def load_progress(path: Path) -> dict[str, list[dict]]:
 
 
 def save_progress(path: Path, data: dict[str, list[dict]]) -> None:
-    path.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
+    from parsers._common import atomic_write_json
+    atomic_write_json(path, data)
 
 
 async def scrape_brand(page, brand: dict, limit: int | None, seen: set[str], stop) -> list[dict]:
@@ -426,10 +516,10 @@ async def scrape_brand(page, brand: dict, limit: int | None, seen: set[str], sto
         return []
     total = await scroll_all(page, stop)
     log(f"{brand['name']}: строк в таблице {total}")
+    parsed_rows = await table_rows(page, brand["name"])
     rows = page.locator("table#table tbody tr")
-    count = await rows.count()
     items = []
-    for index in range(count):
+    for index, item in enumerate(parsed_rows):
         if stop.is_set():
             break
         if not await honor_pause(page, stop):
@@ -437,12 +527,10 @@ async def scrape_brand(page, brand: dict, limit: int | None, seen: set[str], sto
         if limit is not None and len(items) >= limit:
             log(f"Лимит {limit} на бренд")
             break
-        row = rows.nth(index)
-        item = await row_item(row, brand["name"])
-        if not item or item["Артикул"] in seen:
+        if item["Артикул"] in seen:
             continue
         seen.add(item["Артикул"])
-        item["OEM"] = await oem_from_popup(page, row)
+        item["OEM"] = await oem_from_popup(page, rows.nth(index))
         items.append(item)
         log(f"{brand['name']} [{len(items)}] {item['Артикул']} | {item['Цена']} | {item['Наличие']} | OEM {len(item['OEM'])}")
         await asyncio.sleep(random.uniform(0.6, 1.4))
@@ -492,27 +580,15 @@ async def main() -> None:
         browsers = Path("/opt/pw-browsers")
         if browsers.is_dir() and os.environ.get("PLAYWRIGHT_BROWSERS_PATH", "") in {"", "0"}:
             os.environ["PLAYWRIGHT_BROWSERS_PATH"] = str(browsers)
-    chrome = os.environ.get("GNG_CHROME") or CHROME
-    launch = {
-        "headless": not args.show,
-        "slow_mo": 200 if args.show else 0,
-        "args": ["--disable-blink-features=AutomationControlled", "--no-sandbox", "--disable-dev-shm-usage"],
-    }
-    if not args.show and chrome and Path(chrome).is_file():
-        launch["executable_path"] = chrome
+    from parsers._common import boot_parser, launch_kwargs, open_parser_context, save_storage_state
+    boot_parser()
+    launch = launch_kwargs(args.show, 200)
     if args.show:
         log("Браузер откроется отдельным окном — там видно, что делает парсер")
 
     async with async_playwright() as pw:
         browser = await pw.chromium.launch(**launch)
-        context = await browser.new_context(
-            locale="ru-RU",
-            viewport={"width": 1400, "height": 900},
-            user_agent=(
-                "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
-                "(KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36"
-            ),
-        )
+        context, session_loaded = await open_parser_context(browser, PARSER_NAME)
         page = await context.new_page()
         login = os.environ.get("PARTS_LOGIN", "").strip()
         password = os.environ.get("PARTS_PASSWORD", "")
@@ -544,6 +620,7 @@ async def main() -> None:
                 write_xlsx(out, by_brand)
                 total = sum(len(rows) for rows in by_brand.values())
                 log(f"ROWS {total}")
+        await save_storage_state(context, PARSER_NAME)
         await browser.close()
 
     write_xlsx(out, by_brand)

@@ -36,3 +36,5 @@ def test_all_parsers_help_via_dispatch(tmp_path):
         assert result.returncode == 0, f"{name}: {result.stdout}\n{result.stderr}"
         assert "--pages" in result.stdout
         assert "--out" in result.stdout
+        if name == "agri":
+            assert "--concurrency" in result.stdout

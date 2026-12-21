@@ -12,6 +12,8 @@ import urllib.request
 from pathlib import Path
 from tkinter import messagebox
 
+import pult_alert
+import pult_queue
 import pult_runtime as runtime
 
 BUNDLE = runtime.bundle_dir()
@@ -111,6 +113,10 @@ class Desk(tk.Tk):
                 "rows": 0,
                 "out": spec["dir"] / spec["file"],
             }
+        self.queue = pult_queue.QueueState()
+        self.alerter = pult_alert.CaptchaAlerter(root=self)
+        self.queue_label = None
+        self.queue_btn = None
 
         self._build()
         self.after(200, self._pump)
@@ -287,6 +293,26 @@ class Desk(tk.Tk):
             relief="flat",
             font=("Segoe UI", 9),
         ).pack(side="right", padx=(0, 8))
+        self.queue_btn = tk.Button(
+            title_row,
+            text="Запустить все по очереди",
+            command=self._start_queue,
+            bg=ACCENT,
+            fg=INK,
+            relief="flat",
+            font=("Segoe UI", 9, "bold"),
+        )
+        self.queue_btn.pack(side="right", padx=(0, 8))
+        self.queue_stop_btn = tk.Button(
+            title_row,
+            text="Стоп очередь",
+            command=self._stop_queue,
+            bg=SURFACE,
+            fg=FG,
+            relief="flat",
+            font=("Segoe UI", 9),
+        )
+        self.queue_stop_btn.pack(side="right", padx=(0, 8))
         tk.Label(
             header,
             text="Окно программы на этом компьютере. Браузер не нужен.",
@@ -294,6 +320,8 @@ class Desk(tk.Tk):
             fg=MUTED,
             font=("Segoe UI", 10),
         ).pack(anchor="w", pady=(4, 0))
+        self.queue_label = tk.Label(header, text="", bg=BG, fg=ACCENT, font=("Segoe UI", 10, "bold"))
+        self.queue_label.pack(anchor="w", pady=(4, 0))
 
         body = tk.Frame(shell, bg=BG)
         body.pack(fill="both", expand=True, pady=(16, 0))
@@ -588,14 +616,22 @@ class Desk(tk.Tk):
             tag = ""
             if line.startswith("ОШИБКА") or line.startswith("Код выхода"):
                 tag = "err"
-            elif line.startswith("ПАУЗА"):
+            elif line.startswith("ПАУЗА") or pult_alert.is_captcha_line(line):
                 tag = "pause"
             log.insert("end", line + "\n", tag)
             log.see("end")
             log.configure(state="disabled")
-        if line.startswith("ПАУЗА") and job_id:
+        if pult_alert.is_captcha_line(line):
+            self.alerter.notify(line)
+            label = JOBS[job_id]["label"] if job_id else "Парсер"
+            self.error.configure(text=f"{label}: нужно пройти капчу. Реши её в браузере и нажми «Продолжить».", fg=ACCENT)
+            if self.queue_label is not None:
+                self.queue_label.configure(text=(self.queue.status_text({key: spec["label"] for key, spec in JOBS.items()}) + " · капча").strip(" ·"))
+        elif (line.startswith("ПАУЗА") or pult_alert.is_captcha_line(line)) and job_id:
             self.resume_btns[job_id].configure(bg=ACCENT, fg=INK)
             self.error.configure(text=f"{JOBS[job_id]['label']}: пауза. Нажми «Продолжить» у него.", fg=ACCENT)
+        if (line.startswith("ПАУЗА") or pult_alert.is_captcha_line(line)) and job_id:
+            self.resume_btns[job_id].configure(bg=ACCENT, fg=INK)
         elif line.startswith("Продолжаю") and job_id:
             self.resume_btns[job_id].configure(bg=RAISED, fg=FG)
             self.error.configure(text="")
@@ -626,8 +662,84 @@ class Desk(tk.Tk):
         self.error.configure(text="")
         self._append("Сигнал «Продолжить» отправлен", job_id)
 
+    def _labels(self):
+        return {key: spec["label"] for key, spec in JOBS.items()}
+
+    def _refresh_queue_label(self):
+        if self.queue_label is None:
+            return
+        self.queue_label.configure(text=self.queue.status_text(self._labels()))
+
+    def _preflight(self, job_id) -> str | None:
+        if job_id == "agri":
+            articles = runtime.articles_path()
+            if not articles.is_file():
+                return "нет articles.xlsx"
+        try:
+            runtime.resolve_parser(JOBS[job_id]["parser"])
+        except ValueError:
+            return "парсер не найден"
+        if self.limited[job_id].get():
+            try:
+                pages = int(self.pages[job_id].get())
+            except ValueError:
+                return "лимит не число"
+            if pages < 1 or pages > 5000:
+                return "лимит вне диапазона"
+        return None
+
+    def _start_queue(self):
+        if self.queue.active or self._running_count():
+            self.error.configure(text="Сначала останови текущий сбор.")
+            return
+        self.error.configure(text="")
+        first = self.queue.start()
+        self._append("Запускаю все парсеры по очереди.")
+        self._advance_queue(first)
+
+    def _advance_queue(self, job_id):
+        while job_id:
+            reason = self._preflight(job_id)
+            if reason:
+                self._append(f"{JOBS[job_id]['label']}: пропущен ({reason})", job_id)
+                job_id = self.queue.skip(job_id)
+                continue
+            self._refresh_queue_label()
+            started = self._start(job_id)
+            if not started:
+                self._append(f"{JOBS[job_id]['label']}: не запустился", job_id)
+                job_id = self.queue.skip(job_id, pult_queue.RESULT_ERROR)
+                continue
+            return
+        self._finish_queue()
+
+    def _finish_queue(self):
+        self._refresh_queue_label()
+        for line in self.queue.summary_lines(self._labels()):
+            self._append(line)
+        if self.queue_label is not None:
+            self.queue_label.configure(text="Очередь завершена")
+
+    def _stop_queue(self):
+        if not self.queue.active and not self._running_count():
+            return
+        current = self.queue.current
+        self.queue.cancel()
+        if current and self.jobs[current]["status"] == "running":
+            self._stop(current)
+        for line in self.queue.summary_lines(self._labels()):
+            self._append(line)
+        if self.queue_label is not None:
+            self.queue_label.configure(text="Очередь остановлена")
+
     def _toggle(self, job_id):
         self.error.configure(text="")
+        if self.queue.active:
+            if self.jobs[job_id]["status"] == "running":
+                self._stop_queue()
+            else:
+                self.error.configure(text="Сейчас идёт очередь. Нажми «Стоп очередь», если нужно прервать.")
+            return
         if self.jobs[job_id]["status"] == "running":
             self._stop(job_id)
         else:
@@ -639,17 +751,17 @@ class Desk(tk.Tk):
             runtime.resolve_parser(spec["parser"])
         except ValueError:
             self.error.configure(text=f"Не найден парсер {spec['label']}.")
-            return
+            return False
         pages = 0
         if self.limited[job_id].get():
             try:
                 pages = int(self.pages[job_id].get())
             except ValueError:
                 self.error.configure(text="Лимит — целое число.")
-                return
+                return False
             if pages < 1 or pages > 5000:
                 self.error.configure(text="Лимит — от 1 до 5000.")
-                return
+                return False
         login = self.logins[job_id].get().strip()
         self._save(f"login_{job_id}.txt", login)
         spec["dir"].mkdir(parents=True, exist_ok=True)
@@ -679,7 +791,7 @@ class Desk(tk.Tk):
         except OSError as error:
             self.error.configure(text=str(error))
             runtime.write_log(f"Не удалось запустить {spec['label']}: {error}")
-            return
+            return False
         self.jobs[job_id]["proc"] = proc
         self.jobs[job_id]["rows"] = 0
         self.row_labels[job_id].configure(text="0 строк")
@@ -688,6 +800,7 @@ class Desk(tk.Tk):
         limit_text = f"лимит {pages}" if pages else "весь каталог"
         self._append(f"Старт, {limit_text}", job_id)
         threading.Thread(target=self._read, args=(job_id, proc), daemon=True).start()
+        return True
 
     def _read(self, job_id, proc):
         stream = proc.stdout
@@ -738,6 +851,9 @@ class Desk(tk.Tk):
                     self._append("Готово" if code == 0 else f"Код выхода {code}", job_id)
                 if self.jobs[job_id]["out"].is_file():
                     self.file_btns[job_id].configure(text="Открыть Excel", fg=FG)
+                if self.queue.active and self.queue.current == job_id:
+                    nxt = self.queue.finish_current(job_id, code)
+                    self.after(400, lambda next_job=nxt: self._advance_queue(next_job))
         self.after(200, self._pump)
 
     def _open_log(self):
@@ -777,6 +893,8 @@ class Desk(tk.Tk):
         if self._running_count():
             if not messagebox.askokcancel("Пульт", "Сбор ещё идёт. Закрыть и остановить?"):
                 return
+            if self.queue.active:
+                self._stop_queue()
             for job_id, job in list(self.jobs.items()):
                 if job["status"] == "running":
                     self._stop(job_id)

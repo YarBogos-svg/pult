@@ -19,10 +19,10 @@ from openpyxl.utils import get_column_letter
 from playwright.async_api import async_playwright
 
 _APP_ROOT = Path(__file__).resolve().parent.parent
+PARSER_NAME = "agriparts"
 if str(_APP_ROOT) not in sys.path:
     sys.path.insert(0, str(_APP_ROOT))
 
-CHROME = "/opt/pw-browsers/chromium_headless_shell-1248/chrome-headless-shell-linux64/chrome-headless-shell"
 HOME = "https://agriparts.su"
 COLUMNS = [
     "Артикул_запроса", "Статус", "Найденный_оригинал", "Найденный_аналог",
@@ -102,17 +102,31 @@ async def is_challenge(page) -> bool:
 
 
 async def wait_user(page, stop, reason: str) -> bool:
-    log(f"ПАУЗА {reason} Реши это в окне браузера и нажми «Продолжить».")
     try:
-        await page.bring_to_front()
+        from parsers._common import finish_challenge, prepare_challenge
+        await prepare_challenge(page, log)
+        log(f"ПАУЗА {reason} Реши это в окне браузера и нажми «Продолжить».")
     except Exception:
-        pass
+        log(f"ПАУЗА {reason} Реши это в окне браузера и нажми «Продолжить».")
+        try:
+            await page.bring_to_front()
+        except Exception:
+            pass
     while not stop.is_set():
         if CONTINUE is not None and CONTINUE.exists():
             CONTINUE.unlink(missing_ok=True)
-            log("Продолжаю")
+            try:
+                from parsers._common import finish_challenge
+                await finish_challenge(page, PARSER_NAME, log)
+            except Exception:
+                log("Продолжаю")
             return True
         await asyncio.sleep(0.4)
+    try:
+        from parsers._common import guard_for
+        guard_for(page.context).restore()
+    except Exception:
+        pass
     return False
 
 
@@ -132,6 +146,9 @@ async def try_login(page, login: str, password: str, stop) -> None:
         if await is_challenge(page):
             if not await wait_user(page, stop, "Сайт просит проверку перед входом."):
                 return
+        from parsers._common import maybe_skip_login
+        if await maybe_skip_login(page, getattr(page.context, "_pult_session", False), log):
+            return
         if login and password:
             for selector in ("text=Вход", "text=Войти", "a[href*='login']"):
                 locator = page.locator(selector).first
@@ -209,6 +226,12 @@ async def search_article(page, article: str) -> dict:
     return {"query": article, "found": found, "analog_article": analog, "original_article": original, "found_count": len(found)}
 
 
+def _price_value(value):
+    from parsers._common import parse_price_number
+    number = parse_price_number(value)
+    return number if number is not None else (value or "")
+
+
 def in_stock(offer: dict) -> bool:
     stock = (offer.get("Наличие") or "").strip().lower()
     if not stock or "под заказ" in stock:
@@ -252,7 +275,7 @@ def to_row(item: dict) -> dict:
         "Найденный_аналог": analogs[0]["Артикул"] if analogs else "",
         "Бренд": (main or {}).get("Бренд", ""),
         "Название": (main or {}).get("Название", ""),
-        "Цена": (main or {}).get("Цена", ""),
+        "Цена": _price_value((main or {}).get("Цена", "")),
         "Наличие": (main or {}).get("Наличие", ""),
         "Акция": (main or {}).get("Акция", ""),
         "Все_аналоги": format_offers(analogs),
@@ -287,6 +310,9 @@ def write_xlsx(path: Path, items: list[dict]) -> None:
         row = to_row(item)
         sheet.append([row.get(column) for column in COLUMNS])
         fill = next((value for key, value in fills.items() if key in row["Статус"]), None)
+        price_cell = sheet.cell(sheet.max_row, COLUMNS.index("Цена") + 1)
+        if isinstance(price_cell.value, float):
+            price_cell.number_format = '#,##0.00'
         for cell in sheet[sheet.max_row]:
             cell.border = thin
             cell.alignment = Alignment(vertical="top", wrap_text=True)
@@ -296,10 +322,8 @@ def write_xlsx(path: Path, items: list[dict]) -> None:
         sheet.column_dimensions[get_column_letter(column)].width = 60 if COLUMNS[column - 1].startswith("Все_") else 24
     sheet.freeze_panes = "A2"
     sheet.auto_filter.ref = sheet.dimensions
-    path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_suffix(".tmp.xlsx")
-    book.save(tmp)
-    tmp.replace(path)
+    from parsers._common import save_workbook
+    save_workbook(book, path)
 
 
 async def main() -> None:
@@ -307,6 +331,7 @@ async def main() -> None:
     parser.add_argument("--pages", type=int, default=0)
     parser.add_argument("--out", required=True)
     parser.add_argument("--show", action="store_true")
+    parser.add_argument("--concurrency", type=int, default=3)
     args = parser.parse_args()
     limit = args.pages if args.pages > 0 else None
     out = Path(args.out)
@@ -336,10 +361,12 @@ async def main() -> None:
     if limit:
         articles = articles[:limit]
     progress_path = out.with_name("progress.json")
-    saved = json.loads(progress_path.read_text(encoding="utf-8")) if progress_path.is_file() else {}
+    from parsers._common import atomic_write_json, load_json, retry_async
+    saved = load_json(progress_path, {}) or {}
     results = saved.get("results", [])
+    failed = set(saved.get("failed", []))
     done = {item["query"] for item in results}
-    log(f"Артикулов: {len(articles)}. Уже проверено: {len(done)}")
+    log(f"Артикулов: {len(articles)}. Уже проверено: {len(done)}. Ранее упало: {len(failed)}")
 
     stop = asyncio.Event()
     loop = asyncio.get_running_loop()
@@ -356,46 +383,99 @@ async def main() -> None:
         browsers = Path("/opt/pw-browsers")
         if browsers.is_dir() and os.environ.get("PLAYWRIGHT_BROWSERS_PATH", "") in {"", "0"}:
             os.environ["PLAYWRIGHT_BROWSERS_PATH"] = str(browsers)
-    chrome = os.environ.get("GNG_CHROME") or CHROME
-    launch = {"headless": not args.show, "slow_mo": 150 if args.show else 0, "args": ["--disable-blink-features=AutomationControlled", "--no-sandbox"]}
-    if not args.show and chrome and Path(chrome).is_file():
-        launch["executable_path"] = chrome
+    from parsers._common import boot_parser, launch_kwargs, open_parser_context, save_storage_state
+    boot_parser()
+    launch = launch_kwargs(args.show, 150)
     if args.show:
         log("Браузер откроется отдельным окном")
 
     async with async_playwright() as pw:
         browser = await pw.chromium.launch(**launch)
-        context = await browser.new_context(locale="ru-RU", viewport={"width": 1400, "height": 900})
+        context, session_loaded = await open_parser_context(browser, PARSER_NAME)
         page = await context.new_page()
         await try_login(page, os.environ.get("PULT_LOGIN", "").strip(), os.environ.get("PULT_PASSWORD", ""), stop)
-        for index, article in enumerate(articles, start=1):
-            if stop.is_set() or not await honor_pause(page, stop):
-                break
-            if article in done:
-                continue
+        workers = max(1, min(int(args.concurrency or 3), 3))
+        pending = [article for article in articles if article not in done]
+        log(f"Параллельных вкладок: {workers}")
+        lock = asyncio.Lock()
+        challenge_lock = asyncio.Lock()
+        processed = {"count": 0}
+
+        async def persist():
+            atomic_write_json(progress_path, {"results": results, "failed": sorted(failed)})
+            write_xlsx(out, results)
+            log(f"ROWS {len(results)}")
+
+        async def handle_article(tab, article: str, index: int) -> None:
+            nonlocal workers
+            if stop.is_set() or not await honor_pause(tab, stop):
+                return
             log(f"[{index}/{len(articles)}] {article}")
-            try:
-                await page.goto(f"{HOME}/search/?q={article}", timeout=90000, wait_until="domcontentloaded")
+
+            async def _once():
+                await tab.goto(f"{HOME}/search/?q={article}", timeout=90000, wait_until="domcontentloaded")
                 await asyncio.sleep(random.uniform(1.2, 1.8))
-                if await is_challenge(page):
-                    if not await wait_user(page, stop, f"Капча на {article}."):
-                        break
-                parsed = await search_article(page, article)
-            except Exception as error:
-                log(f"Ошибка {article}: {error}")
-                parsed = {"query": article, "found": [], "analog_article": "", "original_article": "", "found_count": 0}
-            results.append(parsed)
-            done.add(article)
-            status = to_row(parsed)["Статус"]
-            log(f"{status}, карточек {parsed['found_count']}")
-            if index % 10 == 0:
-                progress_path.write_text(json.dumps({"results": results}, ensure_ascii=False), encoding="utf-8")
-                write_xlsx(out, results)
-                log(f"ROWS {len(results)}")
-            await asyncio.sleep(random.uniform(1.4, 2.2))
+                if await is_challenge(tab):
+                    raise RuntimeError("challenge")
+                return await search_article(tab, article)
+
+            parsed = None
+            last_error = None
+            for attempt in range(1, 4):
+                try:
+                    parsed = await _once()
+                    break
+                except Exception as error:
+                    last_error = error
+                    if "challenge" in str(error).lower() or await is_challenge(tab):
+                        workers = 1
+                        async with challenge_lock:
+                            if not await wait_user(tab, stop, f"Капча на {article}."):
+                                return
+                        continue
+                    log(f"Ошибка {article}, попытка {attempt}: {error}")
+                    await asyncio.sleep(1.0 * attempt)
+            async with lock:
+                processed["count"] += 1
+                if parsed is None:
+                    failed.add(article)
+                    log(f"Артикул {article} не проверен из-за сети/таймаута, при следующем запуске повторю")
+                else:
+                    failed.discard(article)
+                    results.append(parsed)
+                    done.add(article)
+                    status = to_row(parsed)["Статус"]
+                    log(f"{status}, карточек {parsed['found_count']}")
+                if processed["count"] % 10 == 0:
+                    await persist()
+
+        queue: asyncio.Queue[tuple[int, str]] = asyncio.Queue()
+        for index, article in enumerate(pending, start=1):
+            queue.put_nowait((index, article))
+
+        async def worker(tab):
+            while not stop.is_set():
+                try:
+                    index, article = queue.get_nowait()
+                except asyncio.QueueEmpty:
+                    return
+                if workers == 1 and tab is not page:
+                    queue.put_nowait((index, article))
+                    return
+                await handle_article(tab, article, index)
+                await asyncio.sleep(random.uniform(1.0, 1.8))
+
+        tabs = [page]
+        for _ in range(workers - 1):
+            tabs.append(await context.new_page())
+        await asyncio.gather(*(worker(tab) for tab in tabs))
+        await persist()
+        await save_storage_state(context, PARSER_NAME)
         await browser.close()
     write_xlsx(out, results)
-    progress_path.write_text(json.dumps({"results": results}, ensure_ascii=False), encoding="utf-8")
+    atomic_write_json(progress_path, {"results": results, "failed": sorted(failed)})
+    if failed:
+        log(f"Непроверенных артикулов: {len(failed)}")
     log(f"ROWS {len(results)}")
     log("DONE")
 
