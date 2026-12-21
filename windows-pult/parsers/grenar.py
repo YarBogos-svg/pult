@@ -20,6 +20,10 @@ from openpyxl.utils import get_column_letter
 from playwright.async_api import TimeoutError as PlaywrightTimeout
 from playwright.async_api import async_playwright
 
+_APP_ROOT = Path(__file__).resolve().parent.parent
+if str(_APP_ROOT) not in sys.path:
+    sys.path.insert(0, str(_APP_ROOT))
+
 CHROME = "/opt/pw-browsers/chromium_headless_shell-1248/chrome-headless-shell-linux64/chrome-headless-shell"
 BASE = "https://grenar.ru/brands/john-deere/"
 API_PRODUCT = "https://grenar.ru/api/v1/catalog/products/{}"
@@ -31,8 +35,13 @@ CONCURRENCY = 12
 
 
 def log(message: str) -> None:
-    sys.stdout.buffer.write((message + "\n").encode("utf-8", "replace"))
-    sys.stdout.buffer.flush()
+    stream = getattr(sys.stdout, "buffer", None)
+    if stream is not None:
+        stream.write((message + "\n").encode("utf-8", "replace"))
+        stream.flush()
+    elif sys.stdout is not None:
+        sys.stdout.write(message + "\n")
+        sys.stdout.flush()
     if LOG_FILE is None:
         return
     try:
@@ -386,9 +395,13 @@ async def main() -> None:
             signal.signal(signal.SIGTERM, request_stop)
 
     rows: list[dict] = []
-    browsers = Path("/opt/pw-browsers")
-    if browsers.is_dir() and "PLAYWRIGHT_BROWSERS_PATH" not in os.environ:
-        os.environ["PLAYWRIGHT_BROWSERS_PATH"] = str(browsers)
+    try:
+        import pult_runtime
+        pult_runtime.parser_boot()
+    except Exception:
+        browsers = Path("/opt/pw-browsers")
+        if browsers.is_dir() and os.environ.get("PLAYWRIGHT_BROWSERS_PATH", "") in {"", "0"}:
+            os.environ["PLAYWRIGHT_BROWSERS_PATH"] = str(browsers)
     chrome = os.environ.get("GNG_CHROME") or CHROME
     launch = {
         "headless": not args.show,
