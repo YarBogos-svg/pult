@@ -3,18 +3,79 @@ name: Deploy
 on:
   push:
     branches: [main]
+  pull_request:
   workflow_dispatch:
 
 permissions:
   contents: write
 
+concurrency:
+  group: deploy-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
-  release:
+  test:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
 
-      - name: Pack Windows zip
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install test dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y python3-tk
+          python -m pip install --upgrade pip
+          pip install -r windows-pult/requirements.txt pytest
+
+      - name: Syntax, imports, dispatch
+        env:
+          PULT_DATA_DIR: ${{ runner.temp }}/pult-data
+        run: python -m pytest -q tests
+
+  windows-build:
+    runs-on: windows-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Build standalone app
+        shell: pwsh
+        run: ./scripts/build_windows.ps1
+
+      - name: Smoke-test frozen exe
+        shell: pwsh
+        run: ./scripts/smoke_windows.ps1
+
+      - name: Upload Windows bundle
+        uses: actions/upload-artifact@v4
+        with:
+          name: Pult-Windows
+          path: |
+            Pult-Windows.zip
+            dist/Pult/**
+          if-no-files-found: error
+
+  release:
+    if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
+    needs: [test, windows-build]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Download Windows bundle
+        uses: actions/download-artifact@v4
+        with:
+          name: Pult-Windows
+          path: release-artifacts
+
+      - name: Pack source zip
         run: |
           rm -rf dist
           mkdir -p dist/Pult/windows-pult
@@ -22,7 +83,8 @@ jobs:
           cp zapusk.ps1 dist/Pult/
           cp -r windows-pult/. dist/Pult/windows-pult/
           find dist -type d -name __pycache__ -exec rm -rf {} +
-          (cd dist && zip -r ../Pult-Windows.zip Pult)
+          (cd dist && zip -r ../Pult-Source.zip Pult)
+          cp release-artifacts/Pult-Windows.zip Pult-Windows.zip
 
       - name: Publish release
         env:
@@ -30,12 +92,12 @@ jobs:
         run: |
           VERSION="$(tr -d '[:space:]' < version.txt)"
           TAG="v${VERSION}"
-          NOTES="Автосборка из main. Пульт подтянет эти файлы сам."
+          NOTES="Автосборка из main. Windows: скачай Pult-Windows.zip, распакуй и запусти Install-Pult.bat. Python больше не нужен. Старый запуск через Python остаётся в Pult-Source.zip."
           if gh release view "$TAG" >/dev/null 2>&1; then
-            gh release upload "$TAG" Pult-Windows.zip --clobber
+            gh release upload "$TAG" Pult-Windows.zip Pult-Source.zip --clobber
             gh release edit "$TAG" --title "Пульт ${VERSION}" --notes "$NOTES" --latest
           else
-            gh release create "$TAG" Pult-Windows.zip \
+            gh release create "$TAG" Pult-Windows.zip Pult-Source.zip \
               --title "Пульт ${VERSION}" \
               --notes "$NOTES" \
               --latest

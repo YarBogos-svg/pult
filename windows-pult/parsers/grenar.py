@@ -20,7 +20,11 @@ from openpyxl.utils import get_column_letter
 from playwright.async_api import TimeoutError as PlaywrightTimeout
 from playwright.async_api import async_playwright
 
-CHROME = "/opt/pw-browsers/chromium_headless_shell-1248/chrome-headless-shell-linux64/chrome-headless-shell"
+_APP_ROOT = Path(__file__).resolve().parent.parent
+PARSER_NAME = "grenar"
+if str(_APP_ROOT) not in sys.path:
+    sys.path.insert(0, str(_APP_ROOT))
+
 BASE = "https://grenar.ru/brands/john-deere/"
 API_PRODUCT = "https://grenar.ru/api/v1/catalog/products/{}"
 HEADERS = ["Артикул", "Название", "Бренд", "Цена", "Цена_старая", "Скидка", "Количество", "Отгрузка"]
@@ -31,8 +35,13 @@ CONCURRENCY = 12
 
 
 def log(message: str) -> None:
-    sys.stdout.buffer.write((message + "\n").encode("utf-8", "replace"))
-    sys.stdout.buffer.flush()
+    stream = getattr(sys.stdout, "buffer", None)
+    if stream is not None:
+        stream.write((message + "\n").encode("utf-8", "replace"))
+        stream.flush()
+    elif sys.stdout is not None:
+        sys.stdout.write(message + "\n")
+        sys.stdout.flush()
     if LOG_FILE is None:
         return
     try:
@@ -110,17 +119,31 @@ async def is_challenge(page) -> bool:
 
 
 async def wait_user(page, stop, reason: str) -> bool:
-    log(f"ПАУЗА {reason} Реши это в окне браузера и нажми «Продолжить».")
     try:
-        await page.bring_to_front()
+        from parsers._common import finish_challenge, prepare_challenge
+        await prepare_challenge(page, log)
+        log(f"ПАУЗА {reason} Реши это в окне браузера и нажми «Продолжить».")
     except Exception:
-        pass
+        log(f"ПАУЗА {reason} Реши это в окне браузера и нажми «Продолжить».")
+        try:
+            await page.bring_to_front()
+        except Exception:
+            pass
     while not stop.is_set():
         if CONTINUE is not None and CONTINUE.exists():
             CONTINUE.unlink(missing_ok=True)
-            log("Продолжаю")
+            try:
+                from parsers._common import finish_challenge
+                await finish_challenge(page, PARSER_NAME, log)
+            except Exception:
+                log("Продолжаю")
             return True
         await asyncio.sleep(0.4)
+    try:
+        from parsers._common import guard_for
+        guard_for(page.context).restore()
+    except Exception:
+        pass
     return False
 
 
@@ -140,6 +163,9 @@ async def try_login(page, login: str, password: str, stop) -> None:
         if await is_challenge(page):
             if not await wait_user(page, stop, "Сайт просит проверку перед входом."):
                 return
+        from parsers._common import maybe_skip_login
+        if await maybe_skip_login(page, getattr(page.context, "_pult_session", False), log):
+            return
         if login and password:
             for selector in ("text=Войти", "text=Вход", "a[href*='login']", "button:has-text('Войти')"):
                 locator = page.locator(selector).first
@@ -220,20 +246,14 @@ def write_xlsx(path: Path, rows: list[dict]) -> None:
         sheet.column_dimensions[letter].width = min(width + 6, 42)
     sheet.freeze_panes = "A2"
     sheet.auto_filter.ref = sheet.dimensions
-    path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_suffix(".tmp.xlsx")
-    book.save(tmp)
-    tmp.replace(path)
+    from parsers._common import save_workbook
+    save_workbook(book, path)
 
 
 async def scrape_page(page, page_num: int, stop) -> tuple[str, list[dict]]:
     url = BASE if page_num == 1 else f"{BASE}page/{page_num}/"
     log(f"Открываю страницу {page_num}")
     await page.goto(url, timeout=90000, wait_until="domcontentloaded")
-    try:
-        await page.bring_to_front()
-    except Exception:
-        pass
     await asyncio.sleep(random.uniform(0.8, 1.4))
     if await is_challenge(page):
         if not await wait_user(page, stop, f"Капча на странице {page_num}."):
@@ -312,16 +332,37 @@ async def scrape_page(page, page_num: int, stop) -> tuple[str, list[dict]]:
     return "items", items
 
 
+_HTTP = None
+
+
+def http_opener():
+    global _HTTP
+    if _HTTP is None:
+        import http.client
+        _HTTP = urllib.request.build_opener(urllib.request.HTTPHandler(), urllib.request.HTTPSHandler())
+        _HTTP.addheaders = [("User-Agent", "pult"), ("Connection", "keep-alive")]
+        http.client.HTTPConnection.auto_open = getattr(http.client.HTTPConnection, "auto_open", 1)
+    return _HTTP
+
+
 async def fetch_stock(code: str) -> int | None:
     url = API_PRODUCT.format(code)
+
     def _get():
-        req = urllib.request.Request(url, headers={"User-Agent": "pult"})
-        try:
-            with urllib.request.urlopen(req, timeout=20) as resp:
+        from parsers._common import retry_sync
+
+        def once():
+            req = urllib.request.Request(url, headers={"User-Agent": "pult", "Connection": "keep-alive"})
+            with http_opener().open(req, timeout=20) as resp:
                 data = json.loads(resp.read().decode("utf-8"))
                 return data.get("data", {}).get("stock")
-        except Exception:
+
+        try:
+            return retry_sync(once, attempts=3, log=log, what=f"остаток {code}")
+        except Exception as error:
+            log(f"Остаток {code} не получен после повторов: {error}")
             return None
+
     return await asyncio.to_thread(_get)
 
 
@@ -370,6 +411,10 @@ async def main() -> None:
         if flag.exists():
             flag.unlink()
     log(f"Лог ошибок: {LOG_FILE}")
+    progress_path = out.with_name("progress.json")
+    from parsers._common import atomic_write_json, load_json, retry_async
+    saved = load_json(progress_path, {}) or {}
+    resume = bool(saved) and not saved.get("done")
 
     stop = asyncio.Event()
     loop = asyncio.get_running_loop()
@@ -386,30 +431,22 @@ async def main() -> None:
             signal.signal(signal.SIGTERM, request_stop)
 
     rows: list[dict] = []
-    browsers = Path("/opt/pw-browsers")
-    if browsers.is_dir() and "PLAYWRIGHT_BROWSERS_PATH" not in os.environ:
-        os.environ["PLAYWRIGHT_BROWSERS_PATH"] = str(browsers)
-    chrome = os.environ.get("GNG_CHROME") or CHROME
-    launch = {
-        "headless": not args.show,
-        "slow_mo": 150 if args.show else 0,
-        "args": ["--disable-blink-features=AutomationControlled", "--no-sandbox", "--disable-dev-shm-usage"],
-    }
-    if not args.show and chrome and Path(chrome).is_file():
-        launch["executable_path"] = chrome
+    try:
+        import pult_runtime
+        pult_runtime.parser_boot()
+    except Exception:
+        browsers = Path("/opt/pw-browsers")
+        if browsers.is_dir() and os.environ.get("PLAYWRIGHT_BROWSERS_PATH", "") in {"", "0"}:
+            os.environ["PLAYWRIGHT_BROWSERS_PATH"] = str(browsers)
+    from parsers._common import boot_parser, launch_kwargs, open_parser_context, save_storage_state
+    boot_parser()
+    launch = launch_kwargs(args.show, 150)
     if args.show:
         log("Браузер откроется отдельным окном — там видно, что делает парсер")
 
     async with async_playwright() as pw:
         browser = await pw.chromium.launch(**launch)
-        context = await browser.new_context(
-            locale="ru-RU",
-            viewport={"width": 1400, "height": 900},
-            user_agent=(
-                "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
-                "(KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36"
-            ),
-        )
+        context, session_loaded = await open_parser_context(browser, PARSER_NAME)
         login = os.environ.get("PULT_LOGIN", os.environ.get("GNG_LOGIN", "")).strip()
         password = os.environ.get("PULT_PASSWORD", os.environ.get("GNG_PASSWORD", ""))
         page = await context.new_page()
@@ -419,8 +456,13 @@ async def main() -> None:
             await browser.close()
             return
 
-        seen: set[str] = set()
-        page_num = 1
+        seen: set[str] = set(saved.get("seen") or []) if resume else set()
+        page_num = int(saved.get("page") or 1) if resume else 1
+        if resume:
+            rows.extend(saved.get("rows") or [])
+            log(f"Продолжаю с страницы {page_num}, уже {len(rows)}")
+        finished = False
+        pages_since_save = 0
         while page_num <= 2000:
             if stop.is_set():
                 log("Остановка по запросу")
@@ -432,12 +474,18 @@ async def main() -> None:
                 log(f"Достигнут лимит {limit}")
                 break
             try:
-                status, batch = await scrape_page(page, page_num, stop)
+                current_page = page_num
+
+                async def _scrape_current():
+                    return await scrape_page(page, current_page, stop)
+
+                status, batch = await retry_async(_scrape_current, attempts=3, log=log, what=f"Страница {page_num}")
             except Exception as error:
                 if stop.is_set() or "has been closed" in str(error):
                     log("Остановка по запросу")
                     break
                 log_error(f"Страница {page_num}: {error}")
+                atomic_write_json(progress_path, {"page": page_num, "rows": rows, "seen": list(seen), "done": False})
                 page_num += 1
                 continue
             if status == "stopped":
@@ -445,17 +493,28 @@ async def main() -> None:
                 break
             if status == "empty":
                 log("Дальше страниц нет")
+                finished = True
                 break
             fresh = [row for row in batch if row.get("Артикул") and row["Артикул"] not in seen]
             if batch and not fresh:
                 log("Страница повторяет уже собранное — это конец")
+                finished = True
                 break
             for row in fresh:
                 seen.add(row["Артикул"])
             rows.extend(fresh)
+            pages_since_save += 1
+            atomic_write_json(progress_path, {"page": page_num + 1, "rows": rows, "seen": list(seen), "done": False})
+            if pages_since_save >= 10:
+                snapshot = [{key: value for key, value in row.items() if key != "_code"} for row in rows]
+                write_xlsx(out, snapshot)
+                pages_since_save = 0
             log(f"Страница {page_num}: карточек {len(batch)}, новых {len(fresh)}. Всего {len(rows)}")
             page_num += 1
             await asyncio.sleep(random.uniform(0.6, 1.2))
+        else:
+            finished = True
+        await save_storage_state(context, PARSER_NAME)
         await browser.close()
 
     if rows and not stop.is_set():
@@ -466,6 +525,10 @@ async def main() -> None:
         row.pop("_code", None)
 
     write_xlsx(out, rows)
+    if finished and not stop.is_set():
+        atomic_write_json(progress_path, {"page": 1, "rows": [], "seen": [], "done": True})
+    else:
+        atomic_write_json(progress_path, {"page": page_num, "rows": rows, "seen": list(seen), "done": False})
     log(f"ROWS {len(rows)}")
     log("DONE")
 

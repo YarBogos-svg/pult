@@ -20,16 +20,17 @@ from openpyxl.utils import get_column_letter
 from playwright.async_api import TimeoutError as PlaywrightTimeout
 from playwright.async_api import async_playwright
 
-CHROME = "/opt/pw-browsers/chromium_headless_shell-1248/chrome-headless-shell-linux64/chrome-headless-shell"
+_APP_ROOT = Path(__file__).resolve().parent.parent
+PARSER_NAME = "partsmanager"
+if str(_APP_ROOT) not in sys.path:
+    sys.path.insert(0, str(_APP_ROOT))
+
 HOME = "https://partsmanager.ru/"
 STEP = 100
 COLUMNS = ["Артикул", "Номер", "Бренд", "Код_детали", "Описание", "Наличие", "Цена", "URL"]
 KNOWN = [
     {"name": "ALLBEST", "url": "https://partsmanager.ru/mycatalog/john-deere-allbest/john-deere-allbest?start={}"},
     {"name": "PMPRO", "url": "https://partsmanager.ru/mycatalog/john-deere-pmpro/john-deere-pmpro?start={}"},
-    {"name": "PMPRO", "url": "https://partsmanager.ru/mycatalog/pmpro/pmpro?start={}"},
-    {"name": "PMPRO", "url": "https://partsmanager.ru/mycatalog/pm-pro/pm-pro?start={}"},
-    {"name": "PMPRO", "url": "https://partsmanager.ru/mycatalog/john-deere-pm-pro/john-deere-pm-pro?start={}"},
 ]
 LOG_FILE: Path | None = None
 CONTINUE: Path | None = None
@@ -37,8 +38,13 @@ PAUSE: Path | None = None
 
 
 def log(message: str) -> None:
-    sys.stdout.buffer.write((message + "\n").encode("utf-8", "replace"))
-    sys.stdout.buffer.flush()
+    stream = getattr(sys.stdout, "buffer", None)
+    if stream is not None:
+        stream.write((message + "\n").encode("utf-8", "replace"))
+        stream.flush()
+    elif sys.stdout is not None:
+        sys.stdout.write(message + "\n")
+        sys.stdout.flush()
     if LOG_FILE is None:
         return
     try:
@@ -102,17 +108,31 @@ async def is_challenge(page) -> bool:
 
 
 async def wait_user(page, stop, reason: str) -> bool:
-    log(f"ПАУЗА {reason} Реши это в окне браузера и нажми «Продолжить».")
     try:
-        await page.bring_to_front()
+        from parsers._common import finish_challenge, prepare_challenge
+        await prepare_challenge(page, log)
+        log(f"ПАУЗА {reason} Реши это в окне браузера и нажми «Продолжить».")
     except Exception:
-        pass
+        log(f"ПАУЗА {reason} Реши это в окне браузера и нажми «Продолжить».")
+        try:
+            await page.bring_to_front()
+        except Exception:
+            pass
     while not stop.is_set():
         if CONTINUE is not None and CONTINUE.exists():
             CONTINUE.unlink(missing_ok=True)
-            log("Продолжаю")
+            try:
+                from parsers._common import finish_challenge
+                await finish_challenge(page, PARSER_NAME, log)
+            except Exception:
+                log("Продолжаю")
             return True
         await asyncio.sleep(0.4)
+    try:
+        from parsers._common import guard_for
+        guard_for(page.context).restore()
+    except Exception:
+        pass
     return False
 
 
@@ -146,6 +166,9 @@ async def try_login(page, login: str, password: str, stop) -> None:
         if await is_challenge(page):
             if not await wait_user(page, stop, "Сайт просит проверку перед входом."):
                 return
+        from parsers._common import maybe_skip_login
+        if await maybe_skip_login(page, getattr(page.context, "_pult_session", False), log):
+            return
         if login and password:
             for selector in ("text=Вход", "text=Войти", "a[href*='login']"):
                 locator = page.locator(selector).first
@@ -371,10 +394,8 @@ def write_xlsx(path: Path, by_brand: dict[str, list[dict]]) -> None:
         summary.append([name, len(rows), len({row.get("Артикул") for row in rows})])
     for column in range(1, 4):
         summary.column_dimensions[get_column_letter(column)].width = 22
-    path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_suffix(".tmp.xlsx")
-    book.save(tmp)
-    tmp.replace(path)
+    from parsers._common import save_workbook
+    save_workbook(book, path)
 
 
 async def scrape_catalog(page, catalog: dict, limit: int | None, seen: set[str], stop, save, rows: list[dict]) -> list[dict]:
@@ -393,79 +414,58 @@ async def scrape_catalog(page, catalog: dict, limit: int | None, seen: set[str],
         except PlaywrightTimeout:
             log(f"{catalog['name']}: карточек больше нет")
             break
-        buttons = page.locator("a:has-text('Цены и аналоги')")
-        count = await buttons.count()
-        log(f"{catalog['name']}: кнопок «Цены и аналоги» {count}")
-        if count == 0:
-            items = await catalog_items(page, catalog["name"])
-            log(f"{catalog['name']}: карточек по ссылкам {len(items)}")
-            if not items:
-                break
-            for item in items:
-                if stop.is_set() or not await honor_pause(page, stop):
-                    return rows
-                if item["url"] in seen:
-                    continue
-                log(f"Открываю карточку {item['sku']}")
-                try:
-                    await page.goto(item["url"], timeout=90000, wait_until="domcontentloaded")
-                    await asyncio.sleep(random.uniform(0.8, 1.4))
-                except Exception as error:
-                    log(f"Карточка не открылась: {error}")
-                    continue
-                if not await guard(page, stop, f"Капча на {item['sku']}."):
-                    return rows
-                await open_offers(page)
-                offers = await offers_from_page(page, item["sku"], item["url"])
-                if not offers:
-                    offers = [{
-                        "Артикул": item["sku"], "Номер": 1, "Бренд": item["brand"], "Код_детали": item["sku"],
-                        "Описание": item["name"], "Наличие": "", "Цена": None, "URL": item["url"],
-                    }]
-                rows.extend(offers)
-                seen.add(item["url"])
-                log(f"предложений {len(offers)}")
-                save(catalog["name"], rows, seen)
-            continue
-        for index in range(count):
-            if stop.is_set() or not await honor_pause(page, stop):
-                return rows
-            button = page.locator("a:has-text('Цены и аналоги')").nth(index)
-            try:
-                href = await button.get_attribute("href") or ""
-                if href.startswith("/"):
-                    href = "https://partsmanager.ru" + href
-                sku = href.rstrip("/").split("/")[-1] or f"card-{index + 1}"
-                if href and href in seen:
-                    continue
-                log(f"Открываю карточку {sku}")
-                if href:
-                    if not await open_url(page, href, stop, f"карточка {sku}"):
-                        continue
-                else:
-                    await button.click()
-                    await page.wait_for_timeout(1200)
-                await asyncio.sleep(random.uniform(0.8, 1.4))
-            except Exception as error:
-                log(f"Карточка не открылась: {error}")
+        cards = await page.evaluate(
+            """() => Array.from(document.querySelectorAll("a")).filter((link) => /цены и аналоги|посмотреть/i.test(link.textContent || "") || (link.href || "").includes("/parts/")).map((link) => ({
+                href: link.href || link.getAttribute("href") || "",
+                text: (link.textContent || "").replace(/\\s+/g, " ").trim()
+            }))"""
+        )
+        hrefs = []
+        seen_hrefs = set()
+        for card in cards or []:
+            href = card.get("href") or ""
+            if href.startswith("/"):
+                href = "https://partsmanager.ru" + href
+            if not href or href in seen_hrefs:
                 continue
+            if "/parts/" not in href and "mycatalog" in href:
+                continue
+            seen_hrefs.add(href)
+            hrefs.append(href)
+        log(f"{catalog['name']}: карточек {len(hrefs)}")
+        if not hrefs:
+            items = await catalog_items(page, catalog["name"])
+            hrefs = [item["url"] for item in items if item.get("url")]
+            log(f"{catalog['name']}: карточек по ссылкам {len(hrefs)}")
+            if not hrefs:
+                break
+        for href in hrefs:
+            if stop.is_set() or not await honor_pause(page, stop):
+                save(catalog["name"], rows, seen, force=True)
+                return rows
+            sku = href.rstrip("/").split("/")[-1] or "card"
+            if href in seen:
+                continue
+            log(f"Открываю карточку {sku}")
+            if not await open_url(page, href, stop, f"карточка {sku}"):
+                continue
+            await asyncio.sleep(random.uniform(0.8, 1.4))
             if not await guard(page, stop, f"Капча на {sku}."):
+                save(catalog["name"], rows, seen, force=True)
                 return rows
             await open_offers(page)
-            offers = await offers_from_page(page, sku, page.url)
+            offers = await offers_from_page(page, sku, href)
             if not offers:
                 offers = [{
                     "Артикул": sku, "Номер": 1, "Бренд": catalog["name"], "Код_детали": sku,
-                    "Описание": "", "Наличие": "", "Цена": None, "URL": page.url,
+                    "Описание": "", "Наличие": "", "Цена": None, "URL": href,
                 }]
             rows.extend(offers)
-            if href:
-                seen.add(href)
+            seen.add(href)
             log(f"предложений {len(offers)}")
             save(catalog["name"], rows, seen)
-            await open_url(page, url, stop, "возврат в каталог")
-            await asyncio.sleep(0.6)
         await asyncio.sleep(random.uniform(0.4, 0.8))
+    save(catalog["name"], rows, seen, force=True)
     return rows
 
 
@@ -492,11 +492,16 @@ async def main() -> None:
     if seen:
         log(f"Продолжаю с сохранения: уже {sum(len(items) for items in by_brand.values())} строк")
 
-    def save(name: str, rows: list[dict], done: set[str]) -> None:
+    saved_cards = {"count": 0}
+
+    def save(name: str, rows: list[dict], done: set[str], force: bool = False) -> None:
         by_brand[name] = rows
-        progress_path.write_text(json.dumps({"rows": by_brand, "seen": list(done)}, ensure_ascii=False), encoding="utf-8")
-        write_xlsx(out, by_brand)
-        log(f"Сохранено {sum(len(items) for items in by_brand.values())} строк")
+        from parsers._common import atomic_write_json
+        atomic_write_json(progress_path, {"rows": by_brand, "seen": list(done)})
+        saved_cards["count"] += 1
+        if force or saved_cards["count"] % 30 == 0:
+            write_xlsx(out, by_brand)
+            log(f"Сохранено {sum(len(items) for items in by_brand.values())} строк")
 
     stop = asyncio.Event()
     loop = asyncio.get_running_loop()
@@ -506,17 +511,20 @@ async def main() -> None:
     except NotImplementedError:
         signal.signal(signal.SIGINT, lambda *_: loop.call_soon_threadsafe(stop.set))
 
-    browsers = Path("/opt/pw-browsers")
-    if browsers.is_dir() and "PLAYWRIGHT_BROWSERS_PATH" not in os.environ:
-        os.environ["PLAYWRIGHT_BROWSERS_PATH"] = str(browsers)
-    chrome = os.environ.get("GNG_CHROME") or CHROME
-    launch = {"headless": not args.show, "slow_mo": 150 if args.show else 0, "args": ["--disable-blink-features=AutomationControlled", "--no-sandbox"]}
-    if not args.show and chrome and Path(chrome).is_file():
-        launch["executable_path"] = chrome
+    try:
+        import pult_runtime
+        pult_runtime.parser_boot()
+    except Exception:
+        browsers = Path("/opt/pw-browsers")
+        if browsers.is_dir() and os.environ.get("PLAYWRIGHT_BROWSERS_PATH", "") in {"", "0"}:
+            os.environ["PLAYWRIGHT_BROWSERS_PATH"] = str(browsers)
+    from parsers._common import boot_parser, launch_kwargs, open_parser_context, save_storage_state
+    boot_parser()
+    launch = launch_kwargs(args.show, 150)
 
     async with async_playwright() as pw:
         browser = await pw.chromium.launch(**launch)
-        context = await browser.new_context(locale="ru-RU", viewport={"width": 1400, "height": 900})
+        context, session_loaded = await open_parser_context(browser, PARSER_NAME)
         page = await context.new_page()
         await try_login(page, os.environ.get("PULT_LOGIN", "").strip(), os.environ.get("PULT_PASSWORD", ""), stop)
         if stop.is_set():
@@ -529,7 +537,8 @@ async def main() -> None:
                 break
             rows = list(by_brand.get(catalog["name"], []))
             await scrape_catalog(page, catalog, limit, seen, stop, save, rows)
-            save(catalog["name"], rows, seen)
+            save(catalog["name"], rows, seen, force=True)
+        await save_storage_state(context, PARSER_NAME)
         await browser.close()
     write_xlsx(out, by_brand)
     log(f"ROWS {sum(len(items) for items in by_brand.values())}")

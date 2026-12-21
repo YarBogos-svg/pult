@@ -1,0 +1,15 @@
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.venv/
+venv/
+build/
+dist/
+Pult-Windows.zip
+Pult-Source.zip
+zapusk.log
+windows-pult/results/
+windows-pult/logs/
+windows-pult/login_*.txt
+windows-pult/password_*.txt
+windows-pult/login.txt
