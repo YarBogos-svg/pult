@@ -237,7 +237,14 @@ class Desk(tk.Tk):
             if runtime.chromium_installed():
                 self.events.put(("log", f"Chromium готов: {runtime.chromium_executable()}"))
                 return
-            self.events.put(("log", "Chromium не найден. Скачиваю браузер для парсеров, это может занять несколько минут."))
+            stale = runtime.stale_chromium_executable()
+            required = runtime.required_chromium_executable()
+            if stale is not None:
+                self.events.put(("log", f"Найден Chromium другой версии: {stale}"))
+            if required is not None:
+                self.events.put(("log", f"Нужный Chromium не найден: {required}. Скачиваю браузер для парсеров, это может занять несколько минут."))
+            else:
+                self.events.put(("log", "Chromium не найден. Скачиваю браузер для парсеров, это может занять несколько минут."))
             runtime.install_chromium(log=lambda message: self.events.put(("log", message)))
             self.events.put(("log", "Chromium установлен."))
         except Exception as error:

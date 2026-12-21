@@ -186,11 +186,147 @@ def configure_playwright() -> Path:
     return browsers
 
 
-def chromium_executable() -> Path | None:
-    root = playwright_browsers_dir()
+_REQUIRED_BROWSER_CACHE: dict[str, dict[str, Path | None]] = {}
+_CHROMIUM_BINARY_NAMES = ("chrome.exe", "chrome", "chromium")
+_HEADLESS_BINARY_NAMES = ("chrome-headless-shell.exe", "chrome-headless-shell", "headless_shell")
+
+
+def reset_chromium_cache() -> None:
+    _REQUIRED_BROWSER_CACHE.clear()
+
+
+def _playwright_browsers_json() -> Path | None:
+    candidates: list[Path] = []
+    try:
+        import playwright
+
+        package = Path(playwright.__file__).resolve().parent
+        candidates.append(package / "driver" / "package" / "browsers.json")
+    except Exception:
+        pass
+    candidates.extend(
+        [
+            bundle_dir() / "playwright" / "driver" / "package" / "browsers.json",
+            bundle_dir() / "_internal" / "playwright" / "driver" / "package" / "browsers.json",
+            install_dir() / "_internal" / "playwright" / "driver" / "package" / "browsers.json",
+        ]
+    )
+    for path in candidates:
+        if path.is_file():
+            return path
+    return None
+
+
+def playwright_chromium_revision() -> str | None:
+    path = _playwright_browsers_json()
+    if path is None:
+        return None
+    try:
+        payload = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return None
+    for browser in payload.get("browsers") or []:
+        if browser.get("name") == "chromium" and browser.get("revision"):
+            return str(browser["revision"])
+    return None
+
+
+def _query_playwright_chromium_path() -> Path | None:
+    try:
+        from playwright.sync_api import sync_playwright
+
+        with sync_playwright() as playwright:
+            value = str(playwright.chromium.executable_path or "").strip()
+        if value:
+            return Path(value)
+    except Exception as error:
+        write_log(f"Не удалось определить путь Chromium через Playwright: {error}")
+    return None
+
+
+def _chromium_relative_candidates() -> list[Path]:
+    if is_windows():
+        return [Path("chrome-win64") / "chrome.exe", Path("chrome-win") / "chrome.exe"]
+    if sys.platform == "darwin":
+        return [
+            Path("chrome-mac") / "Chromium.app" / "Contents" / "MacOS" / "Chromium",
+            Path("chrome-mac-arm64") / "Google Chrome for Testing.app" / "Contents" / "MacOS" / "Google Chrome for Testing",
+            Path("chrome-mac-x64") / "Google Chrome for Testing.app" / "Contents" / "MacOS" / "Google Chrome for Testing",
+            Path("chrome-mac") / "Google Chrome for Testing.app" / "Contents" / "MacOS" / "Google Chrome for Testing",
+        ]
+    return [Path("chrome-linux64") / "chrome", Path("chrome-linux") / "chrome"]
+
+
+def _headless_relative_candidates() -> list[Path]:
+    if is_windows():
+        return [
+            Path("chrome-headless-shell-win64") / "chrome-headless-shell.exe",
+            Path("chrome-win") / "headless_shell.exe",
+        ]
+    if sys.platform == "darwin":
+        return [
+            Path("chrome-headless-shell-mac-arm64") / "chrome-headless-shell",
+            Path("chrome-headless-shell-mac-x64") / "chrome-headless-shell",
+            Path("chrome-mac") / "headless_shell",
+        ]
+    return [
+        Path("chrome-headless-shell-linux64") / "chrome-headless-shell",
+        Path("chrome-linux") / "headless_shell",
+    ]
+
+
+def _first_existing_or_default(root: Path, relatives: list[Path]) -> Path:
+    for relative in relatives:
+        candidate = root / relative
+        if candidate.is_file():
+            return candidate
+    return root / relatives[0]
+
+
+def _fallback_required_chromium_path() -> Path | None:
+    revision = playwright_chromium_revision()
+    if not revision:
+        return None
+    root = playwright_browsers_dir() / f"chromium-{revision}"
+    return _first_existing_or_default(root, _chromium_relative_candidates())
+
+
+def _fallback_required_headless_path() -> Path | None:
+    revision = playwright_chromium_revision()
+    if not revision:
+        return None
+    root = playwright_browsers_dir() / f"chromium_headless_shell-{revision}"
+    return _first_existing_or_default(root, _headless_relative_candidates())
+
+
+def _required_browser_paths() -> dict[str, Path | None]:
+    configure_playwright()
+    cache_key = str(playwright_browsers_dir())
+    cached = _REQUIRED_BROWSER_CACHE.get(cache_key)
+    if cached is not None:
+        return cached
+    chromium = _query_playwright_chromium_path() or _fallback_required_chromium_path()
+    headless = _fallback_required_headless_path()
+    if chromium is not None and headless is None:
+        revision = playwright_chromium_revision()
+        if revision:
+            headless = playwright_browsers_dir() / f"chromium_headless_shell-{revision}" / _headless_relative_candidates()[0]
+    paths = {"chromium": chromium, "headless": headless}
+    _REQUIRED_BROWSER_CACHE[cache_key] = paths
+    return paths
+
+
+def required_chromium_executable() -> Path | None:
+    return _required_browser_paths().get("chromium")
+
+
+def required_headless_shell_executable() -> Path | None:
+    return _required_browser_paths().get("headless")
+
+
+def _find_binary_under(root: Path, names: tuple[str, ...]) -> Path | None:
     if not root.is_dir():
         return None
-    names = ("chrome.exe", "chrome", "chromium", "headless_shell", "chrome-headless-shell")
     try:
         for name in names:
             for match in root.rglob(name):
@@ -201,8 +337,60 @@ def chromium_executable() -> Path | None:
     return None
 
 
+def stale_chromium_executable() -> Path | None:
+    root = playwright_browsers_dir()
+    if not root.is_dir():
+        return None
+    required = required_chromium_executable()
+    required_revision = playwright_chromium_revision()
+    try:
+        children = sorted(root.iterdir(), key=lambda path: (0 if path.name.startswith("chromium-") else 1, path.name))
+    except OSError:
+        return None
+    for child in children:
+        name = child.name
+        if not child.is_dir():
+            continue
+        if name.startswith("chromium-") and required_revision and name != f"chromium-{required_revision}":
+            found = _find_binary_under(child, _CHROMIUM_BINARY_NAMES)
+            if found is not None:
+                return found
+        if name.startswith("chromium_headless_shell-") and required_revision and name != f"chromium_headless_shell-{required_revision}":
+            found = _find_binary_under(child, _HEADLESS_BINARY_NAMES)
+            if found is not None and (required is None or found != required):
+                return found
+    return None
+
+
+def chromium_executable() -> Path | None:
+    required = required_chromium_executable()
+    if required is not None and required.is_file():
+        return required
+    revision = playwright_chromium_revision()
+    if revision:
+        found = _find_binary_under(playwright_browsers_dir() / f"chromium-{revision}", _CHROMIUM_BINARY_NAMES)
+        if found is not None:
+            return found
+    return None
+
+
+def headless_shell_executable() -> Path | None:
+    required = required_headless_shell_executable()
+    if required is not None and required.is_file():
+        return required
+    revision = playwright_chromium_revision()
+    if revision:
+        found = _find_binary_under(
+            playwright_browsers_dir() / f"chromium_headless_shell-{revision}",
+            _HEADLESS_BINARY_NAMES,
+        )
+        if found is not None:
+            return found
+    return None
+
+
 def chromium_installed() -> bool:
-    return chromium_executable() is not None
+    return chromium_executable() is not None and headless_shell_executable() is not None
 
 
 class _SafeStream(io.TextIOBase):
@@ -433,20 +621,31 @@ def install_chromium(log=None) -> None:
             log(message)
 
     configure_playwright()
+    reset_chromium_cache()
     browsers = playwright_browsers_dir()
     browsers.mkdir(parents=True, exist_ok=True)
+    required = required_chromium_executable()
     if chromium_installed():
         note(f"Chromium уже установлен: {chromium_executable()}")
         return
+    stale = stale_chromium_executable()
+    if stale is not None:
+        note(f"Найден Chromium другой версии: {stale}")
+    if required is not None:
+        note(f"Нужен Chromium для этой версии Playwright: {required}")
+    else:
+        note("Нужен Chromium для текущей версии Playwright.")
     note(f"Скачиваю Chromium в {browsers}")
     result = _playwright_cli(["install", "chromium"], timeout=600)
     output = ((result.stdout or "") + "\n" + (result.stderr or "")).strip()
     if output:
         note(output[-2000:])
+    reset_chromium_cache()
     if result.returncode != 0 or not chromium_installed():
+        expected = required_chromium_executable() or required or browsers
         raise RuntimeError(
             "Не удалось установить Chromium для Playwright. "
-            f"Код {result.returncode}. Папка: {browsers}"
+            f"Код {result.returncode}. Ожидался файл: {expected}. Папка: {browsers}"
         )
     note(f"Chromium готов: {chromium_executable()}")
 
@@ -503,6 +702,8 @@ def smoke_test() -> int:
         "articles": str(articles_path()),
         "version": local_version(),
         "playwright_browsers": str(playwright_browsers_dir()),
+        "playwright_chromium_revision": playwright_chromium_revision(),
+        "required_chromium": str(required_chromium_executable() or ""),
         "chromium_installed": chromium_installed(),
         "parsers": {},
     }

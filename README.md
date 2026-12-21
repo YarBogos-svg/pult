@@ -11,7 +11,7 @@
 
 Можно не устанавливать программу и просто открыть `Pult.exe` из распакованной папки.
 
-При первом запуске пульт сам скачает Chromium в `%LOCALAPPDATA%\ms-playwright`. Excel, логи, логины и `articles.xlsx` лежат в `%LOCALAPPDATA%\Pult`. Кнопка **Папка данных** открывает эту папку.
+При первом запуске пульт сам скачает Chromium той ревизии, которую требует встроенный Playwright, в `%LOCALAPPDATA%\ms-playwright`. Старые папки `chromium-*` от прошлых установок не считаются готовым браузером. Excel, логи, логины и `articles.xlsx` лежат в `%LOCALAPPDATA%\Pult`. Кнопка **Папка данных** открывает эту папку.
 
 Если окно закрылось с ошибкой, смотри `%LOCALAPPDATA%\Pult\logs\pult-crash.log`.
 
