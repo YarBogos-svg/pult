@@ -247,18 +247,44 @@ class _SafeStream(io.TextIOBase):
         return False
 
 
+def _usable_stream(stream) -> bool:
+    return stream is not None and callable(getattr(stream, "write", None))
+
+
+def _fallback_stream():
+    try:
+        logs_dir().mkdir(parents=True, exist_ok=True)
+        return open(app_log_path(), "a", encoding="utf-8", buffering=1)
+    except Exception:
+        return open(os.devnull, "w", encoding="utf-8")
+
+
+def _inherit_fd(fd: int):
+    try:
+        return os.fdopen(os.dup(fd), "w", encoding="utf-8", closefd=True)
+    except Exception:
+        return None
+
+
 def ensure_stdio() -> None:
     global _STDIO_READY
-    if _STDIO_READY:
-        return
-    logs_dir().mkdir(parents=True, exist_ok=True)
-    fallback = open(app_log_path(), "a", encoding="utf-8", buffering=1)
-    stdout_raw = getattr(sys.stdout, "buffer", None) if sys.stdout is not None else None
-    stderr_raw = getattr(sys.stderr, "buffer", None) if sys.stderr is not None else None
-    if sys.stdout is None or stdout_raw is None:
-        sys.stdout = _SafeStream(stdout_raw, fallback)
-    if sys.stderr is None or stderr_raw is None:
-        sys.stderr = _SafeStream(stderr_raw, fallback)
+    fallback = None
+    for name, fd in (("stdout", 1), ("stderr", 2)):
+        stream = getattr(sys, name, None)
+        if _usable_stream(stream) and getattr(stream, "buffer", None) is not None:
+            continue
+        inherited = _inherit_fd(fd)
+        if inherited is not None:
+            setattr(sys, name, inherited)
+            continue
+        if fallback is None:
+            fallback = _fallback_stream()
+        raw = getattr(stream, "buffer", None) if stream is not None else None
+        setattr(sys, name, _SafeStream(raw, fallback))
+    if not _usable_stream(getattr(sys, "__stdout__", None)):
+        sys.__stdout__ = sys.stdout
+    if not _usable_stream(getattr(sys, "__stderr__", None)):
+        sys.__stderr__ = sys.stderr
     _STDIO_READY = True
 
 
