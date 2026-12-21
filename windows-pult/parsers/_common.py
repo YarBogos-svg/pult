@@ -58,7 +58,24 @@ TRANSIENT_MARKERS = (
     "429",
     "target closed",
     "has been closed",
+    "too many requests",
+    "rate limit",
 )
+RATE_LIMIT_STATUSES = {429, 503}
+RATE_LIMIT_TEXT_MARKERS = (
+    "service temporarily unavailable",
+    "too many requests per second",
+    "too many requests",
+    "429 too many",
+    "rate limit",
+    "слишком много запросов",
+    "превышен лимит запросов",
+    "превышен лимит",
+)
+
+
+class RateLimitedError(RuntimeError):
+    """Сайт ответил 503/429 или текстом про лимит запросов."""
 
 
 def data_root() -> Path:
@@ -304,7 +321,80 @@ async def page_looks_logged_in(page) -> bool:
     return any(marker in text for marker in LOGGED_IN_MARKERS)
 
 
+def is_rate_limited_status(status) -> bool:
+    try:
+        return int(status) in RATE_LIMIT_STATUSES
+    except (TypeError, ValueError):
+        return False
+
+
+def is_rate_limited_text(text: str) -> bool:
+    low = (text or "").lower()
+    return any(marker in low for marker in RATE_LIMIT_TEXT_MARKERS)
+
+
+def is_rate_limited(status=None, text: str = "") -> bool:
+    return is_rate_limited_status(status) or is_rate_limited_text(text)
+
+
+def rate_limit_delay(attempt: int, *, base: float = 5.0, cap: float = 60.0, jitter: float = 0.8) -> float:
+    step = max(1, int(attempt or 1))
+    delay = min(float(cap), float(base) * (2 ** (step - 1)))
+    if jitter and jitter > 0:
+        delay += random.uniform(0.1, float(jitter))
+    return delay
+
+
+class RequestPacer:
+    """Держит минимальный интервал между запросами к одному сайту."""
+
+    def __init__(self, min_interval: float) -> None:
+        self.min_interval = max(0.0, float(min_interval))
+        self._lock = asyncio.Lock()
+        self._last = 0.0
+
+    async def wait(self) -> None:
+        async with self._lock:
+            now = time.monotonic()
+            pause = self.min_interval - (now - self._last)
+            if pause > 0:
+                await asyncio.sleep(pause)
+            self._last = time.monotonic()
+
+
+async def page_visible_text(page) -> str:
+    chunks: list[str] = []
+    try:
+        chunks.append(await page.title())
+    except Exception:
+        pass
+    try:
+        chunks.append(await page.inner_text("body"))
+    except Exception:
+        try:
+            chunks.append(await page.content())
+        except Exception:
+            pass
+    return "\n".join(chunk for chunk in chunks if chunk)
+
+
+async def navigation_is_rate_limited(page, response=None) -> bool:
+    status = getattr(response, "status", None) if response is not None else None
+    if is_rate_limited_status(status):
+        return True
+    return is_rate_limited_text(await page_visible_text(page))
+
+
+async def raise_if_rate_limited(page, response=None, *, what: str = "страница") -> None:
+    if await navigation_is_rate_limited(page, response):
+        status = getattr(response, "status", None) if response is not None else None
+        detail = f"HTTP {status}" if status else "ответ сайта"
+        raise RateLimitedError(f"503/429 {what}: {detail}, too many requests")
+
+
 def is_transient_error(error: BaseException | str) -> bool:
+    if isinstance(error, RateLimitedError):
+        return True
     text = str(error).lower()
     return any(marker in text for marker in TRANSIENT_MARKERS)
 

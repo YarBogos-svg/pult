@@ -253,8 +253,10 @@ def write_xlsx(path: Path, rows: list[dict]) -> None:
 async def scrape_page(page, page_num: int, stop) -> tuple[str, list[dict]]:
     url = BASE if page_num == 1 else f"{BASE}page/{page_num}/"
     log(f"Открываю страницу {page_num}")
-    await page.goto(url, timeout=90000, wait_until="domcontentloaded")
+    response = await page.goto(url, timeout=90000, wait_until="domcontentloaded")
     await asyncio.sleep(random.uniform(0.8, 1.4))
+    from parsers._common import raise_if_rate_limited
+    await raise_if_rate_limited(page, response, what=f"страница {page_num}")
     if await is_challenge(page):
         if not await wait_user(page, stop, f"Капча на странице {page_num}."):
             return "stopped", []
