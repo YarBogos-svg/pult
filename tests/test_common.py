@@ -120,3 +120,42 @@ def test_retry_sync_stops_on_permanent_error():
 
     with pytest.raises(ValueError):
         common.retry_sync(boom, attempts=3, base_delay=0.01)
+
+
+def test_rate_limit_detects_http_status_and_agriparts_body():
+    assert common.is_rate_limited_status(503)
+    assert common.is_rate_limited_status(429)
+    assert not common.is_rate_limited_status(200)
+    assert not common.is_rate_limited_status(None)
+    body = "Service Temporarily Unavailable\nYou have made too many requests per second."
+    assert common.is_rate_limited_text(body)
+    assert common.is_rate_limited(503, "")
+    assert common.is_rate_limited(200, body)
+    assert not common.is_rate_limited(200, "Найден фильтр AH217634")
+    assert common.is_transient_error(common.RateLimitedError("503 too many requests"))
+    assert common.is_transient_error("HTTP Error 429: Too Many Requests")
+
+
+def test_rate_limit_delay_grows_and_caps():
+    assert common.rate_limit_delay(1, jitter=0) == 5.0
+    assert common.rate_limit_delay(2, jitter=0) == 10.0
+    assert common.rate_limit_delay(3, jitter=0) == 20.0
+    assert common.rate_limit_delay(5, jitter=0) == 60.0
+    delayed = common.rate_limit_delay(1, jitter=0.8)
+    assert 5.1 <= delayed <= 5.8
+
+
+def test_request_pacer_enforces_minimum_interval():
+    import asyncio
+    import time
+
+    pacer = common.RequestPacer(0.05)
+
+    async def run():
+        started = time.monotonic()
+        await pacer.wait()
+        await pacer.wait()
+        return time.monotonic() - started
+
+    elapsed = asyncio.run(run())
+    assert elapsed >= 0.05

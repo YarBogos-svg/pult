@@ -24,6 +24,13 @@ if str(_APP_ROOT) not in sys.path:
     sys.path.insert(0, str(_APP_ROOT))
 
 HOME = "https://agriparts.su"
+DEFAULT_CONCURRENCY = 1
+MAX_CONCURRENCY = 1
+MIN_SEARCH_INTERVAL = 2.0
+SEARCH_SETTLE = (1.6, 2.4)
+WORKER_PAUSE = (0.4, 0.8)
+RATE_LIMIT_ATTEMPTS = 8
+NETWORK_ATTEMPTS = 3
 COLUMNS = [
     "Артикул_запроса", "Статус", "Найденный_оригинал", "Найденный_аналог",
     "Бренд", "Название", "Цена", "Наличие", "Акция", "Все_аналоги", "Все_оригиналы",
@@ -31,6 +38,27 @@ COLUMNS = [
 LOG_FILE: Path | None = None
 CONTINUE: Path | None = None
 PAUSE: Path | None = None
+
+
+def resolve_concurrency(requested: int | None) -> int:
+    try:
+        value = int(requested) if requested else DEFAULT_CONCURRENCY
+    except (TypeError, ValueError):
+        value = DEFAULT_CONCURRENCY
+    return max(1, min(value, MAX_CONCURRENCY))
+
+
+def search_pause_seconds() -> float:
+    return random.uniform(*SEARCH_SETTLE)
+
+
+def looks_like_rate_limit(error: BaseException | str) -> bool:
+    from parsers._common import RateLimitedError, is_rate_limited_text
+
+    if isinstance(error, RateLimitedError):
+        return True
+    text = str(error).lower()
+    return is_rate_limited_text(text) or "http 503" in text or "http 429" in text
 
 
 def log(message: str) -> None:
@@ -140,9 +168,27 @@ async def honor_pause(page, stop) -> bool:
 async def try_login(page, login: str, password: str, stop) -> None:
     try:
         log("Открываю AgriParts")
-        await page.goto(HOME, timeout=90000, wait_until="domcontentloaded")
-        await page.bring_to_front()
-        await asyncio.sleep(1.5)
+        from parsers._common import RateLimitedError, raise_if_rate_limited, rate_limit_delay
+        opened = False
+        for attempt in range(1, RATE_LIMIT_ATTEMPTS + 1):
+            response = await page.goto(HOME, timeout=90000, wait_until="domcontentloaded")
+            await page.bring_to_front()
+            await asyncio.sleep(1.5)
+            try:
+                await raise_if_rate_limited(page, response, what="главная AgriParts")
+                opened = True
+                break
+            except RateLimitedError:
+                delay = rate_limit_delay(attempt)
+                log(
+                    f"Сайт agriparts.su ограничил частоту запросов при открытии. "
+                    f"Жду {delay:.0f} с и повторю (попытка {attempt}/{RATE_LIMIT_ATTEMPTS})."
+                )
+                await asyncio.sleep(delay)
+        if not opened:
+            log_error("Сайт agriparts.su так и не пустил из-за лимита запросов.")
+            await wait_user(page, stop, "Сайт ограничил частоту запросов. Подожди и нажми «Продолжить».")
+            return
         if await is_challenge(page):
             if not await wait_user(page, stop, "Сайт просит проверку перед входом."):
                 return
@@ -186,6 +232,9 @@ async def try_login(page, login: str, password: str, stop) -> None:
 
 
 async def search_article(page, article: str) -> dict:
+    from parsers._common import RateLimitedError, navigation_is_rate_limited
+    if await navigation_is_rate_limited(page):
+        raise RateLimitedError("503/429 поиск: too many requests per second")
     data = await page.evaluate(
         """() => Array.from(document.querySelectorAll(".r-product-card")).map((card) => {
             const text = (selector) => {
@@ -224,6 +273,75 @@ async def search_article(page, article: str) -> dict:
         elif "оригинал" in kind and not original:
             original = item["Артикул"]
     return {"query": article, "found": found, "analog_article": analog, "original_article": original, "found_count": len(found)}
+
+
+async def fetch_article(
+    tab,
+    article: str,
+    *,
+    stop=None,
+    pacer=None,
+    sleep=None,
+    log_fn=None,
+    settle: bool = True,
+    rate_attempts: int = RATE_LIMIT_ATTEMPTS,
+    network_attempts: int = NETWORK_ATTEMPTS,
+    delay_fn=None,
+):
+    from parsers._common import navigation_is_rate_limited, raise_if_rate_limited, rate_limit_delay
+
+    sleeper = sleep or asyncio.sleep
+    logger = log_fn or log
+    delay_for = delay_fn or rate_limit_delay
+    rate_hits = 0
+    network_hits = 0
+    while True:
+        if stop is not None and stop.is_set():
+            return None
+        try:
+            if pacer is not None:
+                await pacer.wait()
+            response = await tab.goto(
+                f"{HOME}/search/?q={article}", timeout=90000, wait_until="domcontentloaded"
+            )
+            if settle:
+                await sleeper(search_pause_seconds())
+            if await is_challenge(tab):
+                raise RuntimeError("challenge")
+            await raise_if_rate_limited(tab, response, what=f"поиск {article}")
+            return await search_article(tab, article)
+        except Exception as error:
+            if stop is not None and stop.is_set():
+                return None
+            if "challenge" in str(error).lower() or await is_challenge(tab):
+                raise
+            rate_limited = looks_like_rate_limit(error)
+            if not rate_limited:
+                try:
+                    rate_limited = await navigation_is_rate_limited(tab)
+                except Exception:
+                    rate_limited = False
+            if rate_limited:
+                rate_hits += 1
+                if rate_hits >= rate_attempts:
+                    logger(
+                        f"Артикул {article} не проверен: agriparts.su продолжил отвечать 503/429 "
+                        f"после {rate_hits} попыток. Это не «не найдено», при следующем запуске повторю."
+                    )
+                    return None
+                delay = delay_for(rate_hits)
+                logger(
+                    f"Сайт agriparts.su ограничил частоту запросов на артикуле {article} "
+                    f"(503/429). Это не «не найдено». Жду {delay:.0f} с и повторю "
+                    f"(попытка {rate_hits}/{rate_attempts})."
+                )
+                await sleeper(delay)
+                continue
+            network_hits += 1
+            logger(f"Ошибка {article}, попытка {network_hits}: {error}")
+            if network_hits >= network_attempts:
+                return None
+            await sleeper(1.0 * network_hits)
 
 
 def _price_value(value):
@@ -331,7 +449,7 @@ async def main() -> None:
     parser.add_argument("--pages", type=int, default=0)
     parser.add_argument("--out", required=True)
     parser.add_argument("--show", action="store_true")
-    parser.add_argument("--concurrency", type=int, default=3)
+    parser.add_argument("--concurrency", type=int, default=DEFAULT_CONCURRENCY)
     args = parser.parse_args()
     limit = args.pages if args.pages > 0 else None
     out = Path(args.out)
@@ -361,7 +479,7 @@ async def main() -> None:
     if limit:
         articles = articles[:limit]
     progress_path = out.with_name("progress.json")
-    from parsers._common import atomic_write_json, load_json, retry_async
+    from parsers._common import RequestPacer, atomic_write_json, load_json
     saved = load_json(progress_path, {}) or {}
     results = saved.get("results", [])
     failed = set(saved.get("failed", []))
@@ -394,12 +512,19 @@ async def main() -> None:
         context, session_loaded = await open_parser_context(browser, PARSER_NAME)
         page = await context.new_page()
         await try_login(page, os.environ.get("PULT_LOGIN", "").strip(), os.environ.get("PULT_PASSWORD", ""), stop)
-        workers = max(1, min(int(args.concurrency or 3), 3))
+        requested = args.concurrency
+        workers = resolve_concurrency(requested)
         pending = [article for article in articles if article not in done]
-        log(f"Параллельных вкладок: {workers}")
+        if requested and int(requested) > MAX_CONCURRENCY:
+            log(
+                f"Сайт agriparts.su ограничивает частоту запросов, "
+                f"запрошено вкладок {requested}, оставляю {workers}"
+            )
+        log(f"Параллельных вкладок: {workers}. Пауза между поисками не меньше {MIN_SEARCH_INTERVAL:.1f} с")
         lock = asyncio.Lock()
         challenge_lock = asyncio.Lock()
         processed = {"count": 0}
+        pacer = RequestPacer(MIN_SEARCH_INTERVAL)
 
         async def persist():
             atomic_write_json(progress_path, {"results": results, "failed": sorted(failed)})
@@ -412,34 +537,25 @@ async def main() -> None:
                 return
             log(f"[{index}/{len(articles)}] {article}")
 
-            async def _once():
-                await tab.goto(f"{HOME}/search/?q={article}", timeout=90000, wait_until="domcontentloaded")
-                await asyncio.sleep(random.uniform(1.2, 1.8))
-                if await is_challenge(tab):
-                    raise RuntimeError("challenge")
-                return await search_article(tab, article)
-
             parsed = None
-            last_error = None
-            for attempt in range(1, 4):
+            while parsed is None and not stop.is_set():
                 try:
-                    parsed = await _once()
+                    parsed = await fetch_article(tab, article, stop=stop, pacer=pacer)
                     break
                 except Exception as error:
-                    last_error = error
                     if "challenge" in str(error).lower() or await is_challenge(tab):
                         workers = 1
                         async with challenge_lock:
                             if not await wait_user(tab, stop, f"Капча на {article}."):
                                 return
                         continue
-                    log(f"Ошибка {article}, попытка {attempt}: {error}")
-                    await asyncio.sleep(1.0 * attempt)
+                    log(f"Ошибка {article}: {error}")
+                    break
             async with lock:
                 processed["count"] += 1
                 if parsed is None:
                     failed.add(article)
-                    log(f"Артикул {article} не проверен из-за сети/таймаута, при следующем запуске повторю")
+                    log(f"Артикул {article} не проверен, при следующем запуске повторю")
                 else:
                     failed.discard(article)
                     results.append(parsed)
@@ -463,7 +579,7 @@ async def main() -> None:
                     queue.put_nowait((index, article))
                     return
                 await handle_article(tab, article, index)
-                await asyncio.sleep(random.uniform(1.0, 1.8))
+                await asyncio.sleep(random.uniform(*WORKER_PAUSE))
 
         tabs = [page]
         for _ in range(workers - 1):

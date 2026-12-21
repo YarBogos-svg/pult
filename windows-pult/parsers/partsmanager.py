@@ -148,7 +148,12 @@ async def open_url(page, url: str, stop, what: str) -> bool:
         if stop.is_set():
             return False
         try:
-            await page.goto(url, timeout=90000, wait_until="domcontentloaded")
+            response = await page.goto(url, timeout=90000, wait_until="domcontentloaded")
+            from parsers._common import navigation_is_rate_limited
+            if await navigation_is_rate_limited(page, response):
+                log(f"{what}: сайт ограничил частоту запросов (503/429), попытка {attempt + 1}")
+                await asyncio.sleep(2 + attempt * 2)
+                continue
             return True
         except Exception as error:
             log(f"{what} не открылась, попытка {attempt + 1}: {str(error)[:80]}")

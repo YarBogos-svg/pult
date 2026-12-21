@@ -338,8 +338,10 @@ async def try_login(page, login: str, password: str, stop) -> None:
 async def scrape_page(page, page_num: int, known: int | None, stop) -> tuple[str, list[dict], int | None]:
     url = BASE.format((page_num - 1) * STEP)
     log(f"Открываю страницу {page_num}" + (f" из {known}" if known else ""))
-    await page.goto(url, timeout=90000, wait_until="domcontentloaded")
+    response = await page.goto(url, timeout=90000, wait_until="domcontentloaded")
     await asyncio.sleep(random.uniform(1.0, 2.0))
+    from parsers._common import raise_if_rate_limited
+    await raise_if_rate_limited(page, response, what=f"страница {page_num}")
     html = await page.content()
     found = total_pages(html) or known
     while not stop.is_set():
