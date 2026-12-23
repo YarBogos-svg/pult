@@ -236,21 +236,27 @@ async def search_article(page, article: str) -> dict:
     if await navigation_is_rate_limited(page):
         raise RateLimitedError("503/429 поиск: too many requests per second")
     data = await page.evaluate(
-        """() => Array.from(document.querySelectorAll(".r-product-card")).map((card) => {
-            const text = (selector) => {
-                const node = card.querySelector(selector);
-                return node ? node.innerText.trim() : "";
-            };
-            return {
-                type: text(".r-product-card__badges .r-badge span"),
-                brand: text(".r-product-card__brand .r-badge span"),
-                article: text(".r-product-card__article"),
-                title: text(".r-product-card__title"),
-                price: text(".r-product-card__price .price span").replace(/\\u00a0/g, " "),
-                stock: text(".r-product-card__availability button").split("\\n")[0],
-                sale: card.querySelector(".r-product-card__sale") ? "Да" : ""
-            };
-        })"""
+        """() => {
+            if (!document || typeof document.querySelectorAll !== "function") return [];
+            return Array.from(document.querySelectorAll(".r-product-card") || []).map((card) => {
+                if (!card || typeof card.querySelector !== "function") {
+                    return { type: "", brand: "", article: "", title: "", price: "", stock: "", sale: "" };
+                }
+                const text = (selector) => {
+                    const node = card.querySelector(selector);
+                    return node ? String(node.innerText || node.textContent || "").trim() : "";
+                };
+                return {
+                    type: text(".r-product-card__badges .r-badge span"),
+                    brand: text(".r-product-card__brand .r-badge span"),
+                    article: text(".r-product-card__article"),
+                    title: text(".r-product-card__title"),
+                    price: text(".r-product-card__price .price span").replace(/\\u00a0/g, " "),
+                    stock: text(".r-product-card__availability button").split("\\n")[0],
+                    sale: card.querySelector(".r-product-card__sale") ? "Да" : ""
+                };
+            });
+        }"""
     )
     found = []
     analog = original = ""

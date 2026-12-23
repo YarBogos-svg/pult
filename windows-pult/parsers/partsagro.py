@@ -202,16 +202,21 @@ async def try_login(page, login: str, password: str, stop) -> None:
 
 
 async def list_brands(page) -> list[dict]:
-    raw = await page.evaluate(
-        """() => {
-            const select = document.querySelector("select[ng-model='searchData.brand_id']");
-            if (!select) return [];
-            return Array.from(select.options).map((option) => ({
-                value: option.value,
-                name: (option.textContent || "").replace(/\\s+/g, " ").trim(),
-            }));
-        }"""
-    )
+    try:
+        raw = await page.evaluate(
+            """() => {
+                if (!document || typeof document.querySelector !== "function") return [];
+                const select = document.querySelector("select[ng-model='searchData.brand_id']");
+                if (!select) return [];
+                return Array.from(select.options || []).map((option) => ({
+                    value: option && option.value,
+                    name: ((option && option.textContent) || "").replace(/\\s+/g, " ").trim(),
+                }));
+            }"""
+        )
+    except Exception as error:
+        log(f"ПРЕДУПРЕЖДЕНИЕ Не удалось прочитать список брендов ({error})")
+        raw = []
     brands = []
     seen = set()
     for item in raw or []:
@@ -232,6 +237,7 @@ async def list_brands(page) -> list[dict]:
 async def choose_brand(page, brand: dict) -> None:
     await page.evaluate(
         """({value}) => {
+            if (!document || typeof document.querySelector !== "function") return;
             const select = document.querySelector("select[ng-model='searchData.brand_id']");
             if (!select) return;
             select.value = value;
@@ -271,9 +277,11 @@ async def scroll_all(page, stop) -> int:
             return previous
         await page.evaluate(
             """() => {
+                if (!document || typeof document.querySelector !== "function") return;
                 const box = document.querySelector(".dataTables_scrollBody");
                 if (box) box.scrollTop = box.scrollHeight;
-                window.scrollTo(0, document.body.scrollHeight);
+                const body = document.body;
+                if (body) window.scrollTo(0, body.scrollHeight);
             }"""
         )
         await asyncio.sleep(random.uniform(1.2, 2.0))
@@ -290,26 +298,34 @@ async def scroll_all(page, stop) -> int:
     return previous
 
 
-TABLE_ROWS_JS = """() => Array.from(document.querySelectorAll("table#table tbody tr")).map((row) => {
-    const nameEl = row.querySelector("b.catalog-name span") || row.querySelector("b.catalog-name");
-    const name = ((nameEl && (nameEl.getAttribute("title") || nameEl.textContent)) || "").replace(/\\s+/g, " ").trim();
-    const skuEl = row.querySelector("span.selectable-art");
-    const article = ((skuEl && skuEl.textContent) || "").replace(/\\s+/g, " ").trim();
-    let price = "";
-    for (const cell of row.querySelectorAll("td.text-right span.copy.selectable")) {
-        const classes = cell.getAttribute("class") || "";
-        if (classes.includes("total-sum")) continue;
-        const text = (cell.textContent || "").trim();
-        if (text.includes("₽") || /\\d/.test(text)) { price = text; break; }
-    }
-    let availability = "";
-    for (const cell of row.querySelectorAll("td.text-center")) {
-        const text = (cell.textContent || "").replace(/\\s+/g, " ").trim();
-        const match = text.match(/(\\d+)\\s*\\/\\s*(\\d+)/);
-        if (match) { availability = match[1] + " / " + match[2]; break; }
-    }
-    return {name, article, price, availability};
-})"""
+TABLE_ROWS_JS = """() => {
+    if (!document || typeof document.querySelectorAll !== "function") return [];
+    return Array.from(document.querySelectorAll("table#table tbody tr") || []).map((row) => {
+        if (!row || typeof row.querySelector !== "function") {
+            return {name: "", article: "", price: "", availability: ""};
+        }
+        const nameEl = row.querySelector("b.catalog-name span") || row.querySelector("b.catalog-name");
+        const name = ((nameEl && (nameEl.getAttribute("title") || nameEl.textContent)) || "").replace(/\\s+/g, " ").trim();
+        const skuEl = row.querySelector("span.selectable-art");
+        const article = ((skuEl && skuEl.textContent) || "").replace(/\\s+/g, " ").trim();
+        let price = "";
+        const priceCells = typeof row.querySelectorAll === "function" ? row.querySelectorAll("td.text-right span.copy.selectable") : [];
+        for (const cell of priceCells) {
+            const classes = (cell && cell.getAttribute && cell.getAttribute("class")) || "";
+            if (classes.includes("total-sum")) continue;
+            const text = ((cell && cell.textContent) || "").trim();
+            if (text.includes("₽") || /\\d/.test(text)) { price = text; break; }
+        }
+        let availability = "";
+        const stockCells = typeof row.querySelectorAll === "function" ? row.querySelectorAll("td.text-center") : [];
+        for (const cell of stockCells) {
+            const text = ((cell && cell.textContent) || "").replace(/\\s+/g, " ").trim();
+            const match = text.match(/(\\d+)\\s*\\/\\s*(\\d+)/);
+            if (match) { availability = match[1] + " / " + match[2]; break; }
+        }
+        return {name, article, price, availability};
+    });
+}"""
 
 
 def normalize_row(raw: dict, brand_name: str) -> dict | None:
@@ -323,7 +339,11 @@ def normalize_row(raw: dict, brand_name: str) -> dict | None:
 
 
 async def table_rows(page, brand_name: str) -> list[dict]:
-    raw_rows = await page.evaluate(TABLE_ROWS_JS)
+    try:
+        raw_rows = await page.evaluate(TABLE_ROWS_JS)
+    except Exception as error:
+        log(f"ПРЕДУПРЕЖДЕНИЕ {brand_name}: не удалось прочитать таблицу ({error})")
+        raw_rows = []
     items = []
     for raw in raw_rows or []:
         item = normalize_row(raw, brand_name)
@@ -374,13 +394,14 @@ async def oem_from_popup(page, row) -> list[dict]:
         if not await name.count():
             return found
         oem_ready = """() => {
+            if (!document || typeof document.querySelectorAll !== "function") return false;
             const nodes = document.querySelectorAll(".modal.show .sku-right ul li span.ng-binding, .modal.in .sku-right ul li span.ng-binding");
             return nodes.length > 0 || !!document.querySelector(".modal.show .sku-right, .modal.in .sku-right");
         }"""
         scoped = await row.evaluate(
             """(node) => {
                 try {
-                    if (!window.angular) return [];
+                    if (!node || !window.angular) return [];
                     const scope = window.angular.element(node).scope();
                     const item = scope && (scope.item || scope.row || scope.product || scope.$parent && scope.$parent.item);
                     const raw = item && (item.oem || item.oems || item.OEM || item.analogs || []);
@@ -406,7 +427,10 @@ async def oem_from_popup(page, row) -> list[dict]:
         await page.wait_for_selector(".modal.show .sku-right, .modal.in .sku-right", timeout=8000)
         await page.wait_for_function(oem_ready, timeout=8000)
         modal_rows = await page.evaluate(
-            """() => Array.from(document.querySelectorAll(".modal.show .sku-right ul li span.ng-binding, .modal.in .sku-right ul li span.ng-binding")).map((node) => (node.textContent || "").replace(/\\s+/g, " ").trim()).filter(Boolean)"""
+            """() => {
+                if (!document || typeof document.querySelectorAll !== "function") return [];
+                return Array.from(document.querySelectorAll(".modal.show .sku-right ul li span.ng-binding, .modal.in .sku-right ul li span.ng-binding") || []).map((node) => ((node && node.textContent) || "").replace(/\\s+/g, " ").trim()).filter(Boolean);
+            }"""
         )
         for raw in modal_rows or []:
             number, _, brand = raw.partition(" ")
@@ -529,10 +553,16 @@ async def scrape_brand(page, brand: dict, limit: int | None, seen: set[str], sto
             break
         if item["Артикул"] in seen:
             continue
-        seen.add(item["Артикул"])
-        item["OEM"] = await oem_from_popup(page, rows.nth(index))
-        items.append(item)
-        log(f"{brand['name']} [{len(items)}] {item['Артикул']} | {item['Цена']} | {item['Наличие']} | OEM {len(item['OEM'])}")
+        try:
+            item["OEM"] = await oem_from_popup(page, rows.nth(index))
+            items.append(item)
+            seen.add(item["Артикул"])
+            log(f"{brand['name']} [{len(items)}] {item['Артикул']} | {item['Цена']} | {item['Наличие']} | OEM {len(item['OEM'])}")
+        except Exception as error:
+            log(
+                f"ПРЕДУПРЕЖДЕНИЕ {brand['name']} {item.get('Артикул')}: строка не разобрана ({error}). "
+                "Перехожу к следующей."
+            )
         await asyncio.sleep(random.uniform(0.6, 1.4))
     return items
 
