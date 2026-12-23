@@ -36,6 +36,119 @@ LOG_FILE: Path | None = None
 CONTINUE: Path | None = None
 PAUSE: Path | None = None
 
+PAGE_READY_JS = """() => !!(document && (document.body || document.documentElement))"""
+
+LINKS_JS = """() => {
+    if (!document || typeof document.querySelectorAll !== "function") return [];
+    return Array.from(document.querySelectorAll("a[href]") || []).map((link) => ({
+        href: (link && (link.href || (link.getAttribute && link.getAttribute("href")))) || "",
+        text: ((link && link.textContent) || "").replace(/\\s+/g, " ").trim()
+    }));
+}"""
+
+CATALOG_ITEMS_JS = """() => {
+    const query = (node, selector) => {
+        if (!node || typeof node.querySelector !== "function") return null;
+        try { return node.querySelector(selector); } catch (error) { return null; }
+    };
+    const queryAll = (node, selector) => {
+        if (!node || typeof node.querySelectorAll !== "function") return [];
+        try { return Array.from(node.querySelectorAll(selector) || []); } catch (error) { return []; }
+    };
+    const textOf = (node) => {
+        if (!node) return "";
+        const raw = (node.value != null && node.value !== "")
+            ? node.value
+            : (node.innerText != null && node.innerText !== "" ? node.innerText : (node.textContent || ""));
+        return String(raw || "").replace(/\\s+/g, " ").trim();
+    };
+    if (!document) return [];
+    const cards = queryAll(document, "li.item, .catalog-item, .product-item, .product-card, [class*='product'], [class*='item']");
+    const buttons = queryAll(document, "a").filter((link) =>
+        /цены и аналоги|посмотреть/i.test((link && link.textContent) || "")
+    );
+    const sources = buttons.length ? buttons.map((button) => {
+        if (!button) return null;
+        const closest = typeof button.closest === "function"
+            ? button.closest("li, .product-card, [class*='product'], [class*='item']")
+            : null;
+        return closest || button.parentElement || button;
+    }) : cards;
+    return sources.filter(Boolean).map((card) => {
+        const value = (selector) => textOf(query(card, selector));
+        const link = query(card, "a[href*='/parts/']") || query(card, "a");
+        const article = queryAll(card, "a").map((node) => textOf(node)).find((text) => /[A-Z0-9]{4,}/.test(text)) || "";
+        const fallbackName = String((card && (card.innerText || card.textContent)) || "").split("\\n").slice(0, 3).join(" ");
+        return {
+            sku: value("input[name='number']") || article,
+            brand: value("input[name='brand']"),
+            name: value(".articleDesc a, .articleDesc") || fallbackName,
+            text: textOf(card),
+            href: link ? (link.href || (link.getAttribute && link.getAttribute("href")) || "") : ""
+        };
+    });
+}"""
+
+CARDS_JS = """() => {
+    if (!document || typeof document.querySelectorAll !== "function") return [];
+    return Array.from(document.querySelectorAll("a") || []).filter((link) =>
+        /цены и аналоги|посмотреть/i.test((link && link.textContent) || "") || ((link && link.href) || "").includes("/parts/")
+    ).map((link) => ({
+        href: (link && (link.href || (link.getAttribute && link.getAttribute("href")))) || "",
+        text: ((link && link.textContent) || "").replace(/\\s+/g, " ").trim()
+    }));
+}"""
+
+OFFERS_JS = """() => {
+    const query = (node, selector) => {
+        if (!node || typeof node.querySelector !== "function") return null;
+        try { return node.querySelector(selector); } catch (error) { return null; }
+    };
+    const queryAll = (node, selector) => {
+        if (!node || typeof node.querySelectorAll !== "function") return [];
+        try { return Array.from(node.querySelectorAll(selector) || []); } catch (error) { return []; }
+    };
+    const textOf = (node) => {
+        if (!node) return "";
+        const raw = (node.innerText != null && node.innerText !== "")
+            ? node.innerText
+            : (node.textContent != null ? node.textContent : (node.value != null ? node.value : ""));
+        return String(raw || "").replace(/\\s+/g, " ").trim();
+    };
+    if (!document) return [];
+    const root = document.body || document.documentElement || null;
+    if (!root) return [];
+    const main = {
+        brand: textOf(query(document, "h1, .product-title, .article-title")),
+        code: "",
+        name: "",
+        stock: "",
+        price: ""
+    };
+    const header = query(document, ".product-info, .article-info, .product-card") || document.body || root;
+    const stockEl = query(header, "[class*='availability'], [class*='stock'], [class*='nalich']");
+    const priceEl = query(header, "[class*='price']");
+    if (stockEl) main.stock = textOf(stockEl);
+    if (priceEl) main.price = textOf(priceEl);
+    const rows = queryAll(document, "tr.resultTr2, table tr").filter((row) =>
+        query(row, ".resultBrand, .resultPartCode, td")
+    );
+    const table = rows.map((row) => {
+        const text = (selector) => textOf(query(row, selector));
+        const cells = queryAll(row, "td").map((cell) => textOf(cell));
+        const priced = row && typeof row.getAttribute === "function" ? (row.getAttribute("data-output-price") || "") : "";
+        return {
+            brand: text(".resultBrand .favorite-brand, .resultBrand") || cells[1] || "",
+            code: text(".resultPartCode a, .resultPartCode") || cells[2] || "",
+            name: text(".resultDescription") || cells[3] || "",
+            stock: text(".resultAvailability span, .resultAvailability") || cells[4] || "",
+            price: priced || text(".resultPrice") || cells[cells.length - 2] || ""
+        };
+    }).filter((row) => row.brand || row.code || row.price);
+    if (!table.length && main.brand) table.unshift(main);
+    return table;
+}"""
+
 
 def log(message: str) -> None:
     stream = getattr(sys.stdout, "buffer", None)
@@ -210,17 +323,43 @@ async def try_login(page, login: str, password: str, stop) -> None:
         await wait_user(page, stop, "Вход не прошёл. Войди вручную.")
 
 
+async def page_has_body(page) -> bool:
+    try:
+        return bool(await page.evaluate(PAGE_READY_JS))
+    except Exception:
+        return False
+
+
+async def wait_for_offers_dom(page, attempts: int = 6, delay: float = 0.35) -> bool:
+    """Ждём, пока после клика снова появится body и страница перестанет перестраиваться."""
+    total = max(1, attempts)
+    for attempt in range(total):
+        if await page_has_body(page):
+            return True
+        try:
+            await page.wait_for_load_state("domcontentloaded", timeout=1500)
+        except Exception:
+            pass
+        await asyncio.sleep(delay + attempt * 0.1)
+    return await page_has_body(page)
+
+
 async def open_offers(page) -> None:
     for text in ("Посмотреть другие предложения", "Показать ещё", "Показать все", "Показать больше"):
         button = page.locator(f"text={text}").first
         try:
             if await button.count() and await button.is_visible():
                 await button.click()
-                await page.wait_for_timeout(1200)
                 log(f"Нажал «{text}»")
+                try:
+                    await page.wait_for_timeout(400)
+                except Exception:
+                    pass
+                await wait_for_offers_dom(page)
                 return
         except Exception:
             continue
+    await wait_for_offers_dom(page, attempts=3)
 
 
 async def guard(page, stop, reason: str) -> bool:
@@ -241,12 +380,11 @@ async def discover_catalogs(page) -> list[dict]:
                 await asyncio.sleep(0.4)
         except Exception:
             pass
-    links = await page.evaluate(
-        """() => Array.from(document.querySelectorAll("a[href]")).map((link) => ({
-            href: link.href,
-            text: (link.textContent || "").replace(/\\s+/g, " ").trim()
-        }))"""
-    )
+    try:
+        links = await page.evaluate(LINKS_JS)
+    except Exception as error:
+        log(f"ПРЕДУПРЕЖДЕНИЕ Не удалось прочитать ссылки каталогов: {error}")
+        links = []
     for link in links or []:
         href = (link.get("href") or "").split("?")[0].rstrip("/")
         text = link.get("text") or ""
@@ -266,30 +404,11 @@ async def discover_catalogs(page) -> list[dict]:
 
 
 async def catalog_items(page, catalog_name: str) -> list[dict]:
-    raw = await page.evaluate(
-        """() => {
-            const cards = Array.from(document.querySelectorAll("li.item, .catalog-item, .product-item, .product-card, [class*='product'], [class*='item']"));
-            const buttons = Array.from(document.querySelectorAll("a")).filter((link) =>
-                /цены и аналоги|посмотреть/i.test(link.textContent || "")
-            );
-            const sources = buttons.length ? buttons.map((button) => button.closest("li, .product-card, [class*='product'], [class*='item']") || button.parentElement) : cards;
-            return sources.filter(Boolean).map((card) => {
-                const value = (selector) => {
-                    const node = card.querySelector(selector);
-                    return node ? (node.value || node.textContent || "").trim() : "";
-                };
-                const link = card.querySelector("a[href*='/parts/']") || card.querySelector("a");
-                const article = Array.from(card.querySelectorAll("a")).map((node) => node.textContent.trim()).find((text) => /[A-Z0-9]{4,}/.test(text)) || "";
-                return {
-                    sku: value("input[name='number']") || article,
-                    brand: value("input[name='brand']"),
-                    name: value(".articleDesc a, .articleDesc") || card.innerText.split("\\n").slice(0, 3).join(" "),
-                    text: (card.innerText || "").replace(/\\s+/g, " ").trim(),
-                    href: link ? link.href || link.getAttribute("href") || "" : ""
-                };
-            });
-        }"""
-    )
+    try:
+        raw = await page.evaluate(CATALOG_ITEMS_JS)
+    except Exception as error:
+        log(f"ПРЕДУПРЕЖДЕНИЕ {catalog_name}: не удалось разобрать карточки каталога ({error})")
+        raw = []
     items = []
     seen = set()
     for card in raw or []:
@@ -307,44 +426,11 @@ async def catalog_items(page, catalog_name: str) -> list[dict]:
     return items
 
 
-async def offers_from_page(page, article: str, url: str) -> list[dict]:
-    raw = await page.evaluate(
-        """() => {
-            const main = {
-                brand: (document.querySelector("h1, .product-title, .article-title") || {}).innerText || "",
-                code: "",
-                name: "",
-                stock: "",
-                price: ""
-            };
-            const header = document.querySelector(".product-info, .article-info, .product-card") || document.body;
-            const stockEl = header.querySelector("[class*='availability'], [class*='stock'], [class*='nalich']");
-            const priceEl = header.querySelector("[class*='price']");
-            if (stockEl) main.stock = stockEl.innerText.trim();
-            if (priceEl) main.price = priceEl.innerText.trim();
-            const rows = Array.from(document.querySelectorAll("tr.resultTr2, table tr")).filter((row) =>
-                row.querySelector(".resultBrand, .resultPartCode, td")
-            );
-            const table = rows.map((row) => {
-                const text = (selector) => {
-                    const node = row.querySelector(selector);
-                    return node ? node.innerText.trim() : "";
-                };
-                const cells = Array.from(row.querySelectorAll("td")).map((cell) => cell.innerText.trim());
-                return {
-                    brand: text(".resultBrand .favorite-brand, .resultBrand") || cells[1] || "",
-                    code: text(".resultPartCode a, .resultPartCode") || cells[2] || "",
-                    name: text(".resultDescription") || cells[3] || "",
-                    stock: text(".resultAvailability span, .resultAvailability") || cells[4] || "",
-                    price: row.getAttribute("data-output-price") || text(".resultPrice") || cells[cells.length - 2] || ""
-                };
-            }).filter((row) => row.brand || row.code || row.price);
-            if (!table.length && main.brand) table.unshift(main);
-            return table;
-        }"""
-    )
+def offers_from_raw(raw, article: str, url: str) -> list[dict]:
     offers = []
     for number, row in enumerate(raw or [], start=1):
+        if not isinstance(row, dict):
+            continue
         code = re.sub(r"\s+", " ", row.get("code") or "").strip()
         brand = re.sub(r"\s+", " ", row.get("brand") or "").strip()
         if not code and not brand:
@@ -360,6 +446,29 @@ async def offers_from_page(page, article: str, url: str) -> list[dict]:
             "URL": url,
         })
     return offers
+
+
+async def offers_from_page(page, article: str, url: str) -> list[dict]:
+    last_error: Exception | None = None
+    raw = []
+    for attempt in range(4):
+        ready = await wait_for_offers_dom(page, attempts=3 if attempt == 0 else 2)
+        try:
+            raw = await page.evaluate(OFFERS_JS)
+            last_error = None
+            offers = offers_from_raw(raw, article, url)
+            if offers:
+                return offers
+            if ready and attempt >= 2:
+                return []
+            log(f"Карточка {article}: предложения ещё не появились, повтор {attempt + 1}")
+        except Exception as error:
+            last_error = error
+            log(f"Карточка {article}: разбор DOM не удался, повтор {attempt + 1}: {error}")
+        await asyncio.sleep(0.35 + attempt * 0.2)
+    if last_error:
+        raise last_error
+    return offers_from_raw(raw, article, url)
 
 
 def write_xlsx(path: Path, by_brand: dict[str, list[dict]]) -> None:
@@ -419,12 +528,11 @@ async def scrape_catalog(page, catalog: dict, limit: int | None, seen: set[str],
         except PlaywrightTimeout:
             log(f"{catalog['name']}: карточек больше нет")
             break
-        cards = await page.evaluate(
-            """() => Array.from(document.querySelectorAll("a")).filter((link) => /цены и аналоги|посмотреть/i.test(link.textContent || "") || (link.href || "").includes("/parts/")).map((link) => ({
-                href: link.href || link.getAttribute("href") || "",
-                text: (link.textContent || "").replace(/\\s+/g, " ").trim()
-            }))"""
-        )
+        try:
+            cards = await page.evaluate(CARDS_JS)
+        except Exception as error:
+            log(f"ПРЕДУПРЕЖДЕНИЕ {catalog['name']}: не удалось прочитать список карточек ({error})")
+            cards = []
         hrefs = []
         seen_hrefs = set()
         for card in cards or []:
@@ -452,23 +560,34 @@ async def scrape_catalog(page, catalog: dict, limit: int | None, seen: set[str],
             if href in seen:
                 continue
             log(f"Открываю карточку {sku}")
-            if not await open_url(page, href, stop, f"карточка {sku}"):
-                continue
-            await asyncio.sleep(random.uniform(0.8, 1.4))
-            if not await guard(page, stop, f"Капча на {sku}."):
+            try:
+                if not await open_url(page, href, stop, f"карточка {sku}"):
+                    continue
+                await asyncio.sleep(random.uniform(0.8, 1.4))
+                if not await guard(page, stop, f"Капча на {sku}."):
+                    save(catalog["name"], rows, seen, force=True)
+                    return rows
+                await open_offers(page)
+                offers = await offers_from_page(page, sku, href)
+                if not offers:
+                    offers = [{
+                        "Артикул": sku, "Номер": 1, "Бренд": catalog["name"], "Код_детали": sku,
+                        "Описание": "", "Наличие": "", "Цена": None, "URL": href,
+                    }]
+                rows.extend(offers)
+                seen.add(href)
+                log(f"предложений {len(offers)}")
+                save(catalog["name"], rows, seen)
+            except Exception as error:
+                if stop.is_set() or "has been closed" in str(error):
+                    save(catalog["name"], rows, seen, force=True)
+                    return rows
+                log(
+                    f"ПРЕДУПРЕЖДЕНИЕ Карточка {sku}: не удалось разобрать предложения ({error}). "
+                    "Прогресс сохранён, перехожу к следующей."
+                )
                 save(catalog["name"], rows, seen, force=True)
-                return rows
-            await open_offers(page)
-            offers = await offers_from_page(page, sku, href)
-            if not offers:
-                offers = [{
-                    "Артикул": sku, "Номер": 1, "Бренд": catalog["name"], "Код_детали": sku,
-                    "Описание": "", "Наличие": "", "Цена": None, "URL": href,
-                }]
-            rows.extend(offers)
-            seen.add(href)
-            log(f"предложений {len(offers)}")
-            save(catalog["name"], rows, seen)
+                continue
         await asyncio.sleep(random.uniform(0.4, 0.8))
     save(catalog["name"], rows, seen, force=True)
     return rows

@@ -360,7 +360,10 @@ async def scrape_page(page, page_num: int, known: int | None, stop) -> tuple[str
     if stop.is_set():
         return "stopped", [], found
     await page.evaluate(
-        """() => document.querySelectorAll('.dd-pointer').forEach((el) => { try { el.click() } catch (e) {} })"""
+        """() => {
+            if (!document || typeof document.querySelectorAll !== "function") return;
+            document.querySelectorAll(".dd-pointer").forEach((el) => { try { if (el && typeof el.click === "function") el.click(); } catch (e) {} });
+        }"""
     )
     log(f"Страница {page_num}: раскрываю цены")
     await asyncio.sleep(random.uniform(0.6, 1.2))

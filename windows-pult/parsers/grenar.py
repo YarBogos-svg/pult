@@ -268,15 +268,20 @@ async def scrape_page(page, page_num: int, stop) -> tuple[str, list[dict]]:
     if stop.is_set():
         return "stopped", []
     raw = await page.evaluate(
-        """() => Array.from(document.querySelectorAll("article.product-card")).map((card) => {
+        """() => {
+            if (!document || typeof document.querySelectorAll !== "function") return [];
+            return Array.from(document.querySelectorAll("article.product-card") || []).map((card) => {
             try {
+                if (!card || typeof card.querySelector !== "function") {
+                    return { article: "", name: "", code: "", text: "" };
+                }
                 const link = card.querySelector("a.product-card__media-link, a[href*='/product/']");
                 const articleEl = card.querySelector(".product-card__article, [class*='article']");
                 const nameEl = card.querySelector(".product-card__title, [class*='title']");
-                const article = (articleEl && articleEl.innerText) ? articleEl.innerText : "";
-                const name = (nameEl && nameEl.innerText) ? nameEl.innerText : "";
-                const rawText = card.innerText || "";
-                const text = rawText.replace(/\s+/g, " ").trim();
+                const article = (articleEl && (articleEl.innerText || articleEl.textContent)) ? (articleEl.innerText || articleEl.textContent) : "";
+                const name = (nameEl && (nameEl.innerText || nameEl.textContent)) ? (nameEl.innerText || nameEl.textContent) : "";
+                const rawText = card.innerText || card.textContent || "";
+                const text = rawText.replace(/\\s+/g, " ").trim();
                 let href = "";
                 if (link) {
                     href = link.getAttribute("href") || link.href || "";
@@ -294,7 +299,8 @@ async def scrape_page(page, page_num: int, stop) -> tuple[str, list[dict]]:
             } catch (e) {
                 return { article: "", name: "", code: "", text: "" };
             }
-        })"""
+        });
+        }"""
     )
     items = []
     for card in raw or []:

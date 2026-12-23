@@ -277,13 +277,15 @@ def html_has_challenge_text(html: str) -> bool:
 
 
 VISIBLE_CHALLENGE_JS = """() => {
+    if (!document || typeof document.querySelectorAll !== "function") return false;
     const selectors = [
         "#captcha", ".captcha", "img[src*='captcha']", "input[name*='captcha']",
         "iframe[src*='recaptcha']", "iframe[src*='hcaptcha']",
         "iframe[src*='turnstile']", "iframe[src*='captcha']",
         "iframe[src*='smartcaptcha']", ".cf-turnstile", "#challenge-form"
     ];
-    return selectors.some((selector) => Array.from(document.querySelectorAll(selector)).some((node) => {
+    return selectors.some((selector) => Array.from(document.querySelectorAll(selector) || []).some((node) => {
+        if (!node || typeof node.getBoundingClientRect !== "function") return false;
         const style = getComputedStyle(node);
         const box = node.getBoundingClientRect();
         return style.display !== "none" && style.visibility !== "hidden" && box.width > 20 && box.height > 20;
